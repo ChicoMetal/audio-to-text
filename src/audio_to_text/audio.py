@@ -7,6 +7,8 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
+SILENT = 0.002  # peak below this (~ -54 dBFS) means nothing was captured
+
 
 def _read_mono_int16(path: Path) -> tuple[np.ndarray, int]:
     data, rate = sf.read(str(path), dtype="int16", always_2d=True)
@@ -32,6 +34,21 @@ def mix_tracks(tracks: list[tuple[Path, float]], out_path: Path, rate: int = 160
     for start, data in pieces:
         mix[start:start + len(data)] += data
     sf.write(str(out_path), np.clip(mix, -32768, 32767).astype(np.int16), rate, subtype="PCM_16")
+
+
+def duration(path: Path) -> float | None:
+    """Length in seconds of any audio/video file, or None if it cannot be probed."""
+    try:
+        return float(sf.info(str(path)).duration)
+    except Exception:
+        pass
+    try:
+        import av
+
+        with av.open(str(path)) as container:
+            return container.duration / 1_000_000 if container.duration else None
+    except Exception:
+        return None
 
 
 def peak_level(path: Path) -> float:

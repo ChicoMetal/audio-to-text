@@ -16,6 +16,9 @@ dependencies = [
     "av>=11,<17",  # faster-whisper 1.2 breaks with PyAV >= 18 (removed `metadata_errors`)
     "sherpa-onnx>=1.12",
     "ollama>=0.4",
+    "fastapi>=0.115",
+    "uvicorn>=0.30",
+    "python-multipart>=0.0.9",  # file uploads in the web UI
     "typer>=0.12",
     "rich>=13",
 ]

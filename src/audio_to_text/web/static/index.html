@@ -1,0 +1,593 @@
+<!doctype html>
+<html lang="en" class="h-full">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>a2t — Meeting transcripts</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%234f46e5'/%3E%3Cpath d='M8 13v6M12 9v14M16 12v8M20 7v18M24 12v8' stroke='white' stroke-width='2.4' stroke-linecap='round'/%3E%3C/svg%3E">
+  <script>
+    (function () {
+      var pref = new URLSearchParams(location.search).get('theme');
+      try { pref = pref || localStorage.getItem('a2t.theme'); } catch (e) {}
+      var dark = pref === 'dark' || (pref !== 'light' && matchMedia('(prefers-color-scheme: dark)').matches);
+      document.documentElement.classList.toggle('dark', dark);
+    })();
+  </script>
+  <link rel="stylesheet" href="/static/app.css">
+  <script src="/static/app.js" defer></script>
+  <script src="/static/vendor/alpine.min.js" defer></script>
+</head>
+
+<body class="h-full bg-slate-50 text-slate-900 antialiased dark:bg-slate-950 dark:text-slate-100"
+      x-data="app()" x-init="init()" x-cloak
+      @dragover.window="onDragOver($event)"
+      @keydown.escape.window="showProcess = false; confirmDelete = false; renaming = null">
+
+<div class="flex h-screen flex-col">
+
+  <!-- Connection lost -->
+  <div x-show="offline" x-cloak class="bg-rose-600 px-4 py-2 text-center text-sm font-medium text-white">
+    Lost connection to the a2t server. Is <code class="rounded bg-rose-700 px-1">a2t web</code> still running?
+  </div>
+
+  <!-- Header -->
+  <header class="flex h-14 shrink-0 items-center justify-between gap-4 border-b border-slate-200 bg-white px-4 dark:border-slate-800 dark:bg-slate-900">
+    <a href="#/" class="flex items-center gap-2.5">
+      <span class="flex size-8 items-center justify-center rounded-lg bg-indigo-600 text-white">
+        <svg class="size-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M5 10v4M9 6v12M13 9v6M17 4v16M21 9v6"/></svg>
+      </span>
+      <span class="text-base font-semibold tracking-tight">a2t</span>
+      <span class="hidden text-sm text-slate-500 sm:inline dark:text-slate-400">Meeting transcripts</span>
+    </a>
+
+    <div class="flex items-center gap-2 text-xs">
+      <!-- Live recording shortcut, visible from anywhere -->
+      <a x-show="recording.active" x-cloak href="#/" class="flex items-center gap-2 rounded-full bg-rose-600 px-3 py-1.5 font-medium text-white shadow-sm hover:bg-rose-700">
+        <span class="size-2 animate-pulse rounded-full bg-white"></span>
+        Recording <span class="tabular-nums" x-text="fmtClock(recording.elapsed || 0)"></span>
+      </a>
+
+      <button type="button" @click="cycleTheme()" :title="'Theme: ' + theme + ' (click to change)'"
+              class="rounded-full border border-slate-200 p-1.5 text-slate-500 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800">
+        <svg x-show="theme === 'light'" class="size-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
+        <svg x-show="theme === 'dark'" x-cloak class="size-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 14.5A8 8 0 0 1 9.5 4 8 8 0 1 0 20 14.5z"/></svg>
+        <svg x-show="theme === 'system'" x-cloak class="size-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>
+      </button>
+
+      <template x-if="health">
+        <div class="hidden items-center gap-2 md:flex">
+          <span class="flex items-center gap-1.5 rounded-full border border-slate-200 px-2.5 py-1 text-slate-600 dark:border-slate-700 dark:text-slate-300" title="System audio recorder">
+            <span class="size-2 rounded-full" :class="health.system_audio_ready ? 'bg-emerald-500' : 'bg-amber-400'"></span>
+            <span x-text="health.system_audio_ready ? 'System audio' : 'Preparing…'"></span>
+          </span>
+          <span class="flex items-center gap-1.5 rounded-full border border-slate-200 px-2.5 py-1 text-slate-600 dark:border-slate-700 dark:text-slate-300" title="Microphone inputs found">
+            <span class="size-2 rounded-full" :class="health.mic_devices.length ? 'bg-emerald-500' : 'bg-amber-400'"></span>
+            <span x-text="health.mic_devices.length + (health.mic_devices.length === 1 ? ' microphone' : ' microphones')"></span>
+          </span>
+          <span class="flex items-center gap-1.5 rounded-full border border-slate-200 px-2.5 py-1 text-slate-600 dark:border-slate-700 dark:text-slate-300"
+                :title="health.ollama.ok ? health.ollama.models.length + ' model(s) available' : health.ollama.error">
+            <span class="size-2 rounded-full" :class="health.ollama.ok ? 'bg-emerald-500' : 'bg-rose-500'"></span>
+            <span x-text="health.ollama.ok ? 'Ollama' : 'Ollama offline'"></span>
+          </span>
+        </div>
+      </template>
+    </div>
+  </header>
+
+  <div class="flex min-h-0 flex-1 flex-col md:flex-row">
+
+    <!-- Sidebar -->
+    <aside class="flex shrink-0 flex-col border-slate-200 bg-white md:w-80 md:border-r dark:border-slate-800 dark:bg-slate-900"
+           :class="view === 'session' ? 'hidden md:flex' : 'max-h-72 border-b md:max-h-none md:border-b-0'">
+      <div class="space-y-2 p-3">
+        <a href="#/" class="flex w-full items-center justify-center gap-2 rounded-lg bg-indigo-600 px-3 py-2.5 text-sm font-semibold text-white shadow-sm hover:bg-indigo-500 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600">
+          <svg class="size-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="5" fill="currentColor"/><circle cx="12" cy="12" r="9"/></svg>
+          New recording
+        </a>
+        <label class="flex w-full cursor-pointer items-center justify-center gap-2 rounded-lg border border-slate-300 px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800">
+          <svg class="size-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V4M7 9l5-5 5 5M4 20h16"/></svg>
+          Import audio file
+          <input type="file" accept="audio/*,video/*,.m4a,.mp3,.wav,.mp4,.mov,.flac,.ogg,.opus,.webm,.aac" class="sr-only" @change="importFile($event.target.files[0]); $event.target.value = ''">
+        </label>
+      </div>
+
+      <div class="flex items-center justify-between px-4 pb-1 pt-2">
+        <h2 class="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">Recordings</h2>
+        <span class="text-xs text-slate-400" x-text="sessions.length"></span>
+      </div>
+
+      <nav class="min-h-0 flex-1 overflow-y-auto px-2 pb-3">
+        <template x-if="!sessions.length">
+          <p class="px-3 py-8 text-center text-sm text-slate-500 dark:text-slate-400">No recordings yet.<br>Your first one will show up here.</p>
+        </template>
+        <ul class="space-y-0.5">
+          <template x-for="s in sessions" :key="s.id">
+            <li>
+              <a :href="'#/s/' + s.id"
+                 class="block rounded-lg px-3 py-2.5 transition-colors hover:bg-slate-100 dark:hover:bg-slate-800"
+                 :class="sid === s.id && view === 'session' ? 'bg-indigo-50 ring-1 ring-indigo-200 dark:bg-indigo-500/10 dark:ring-indigo-500/30' : ''">
+                <div class="flex items-start justify-between gap-2">
+                  <span class="truncate text-sm font-medium" x-text="title(s)"></span>
+                  <span class="mt-0.5 flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium" :class="statusBadge(s).cls">
+                    <span x-show="statusBadge(s).pulse" class="size-1.5 animate-pulse rounded-full bg-current"></span>
+                    <span x-text="statusBadge(s).text"></span>
+                  </span>
+                </div>
+                <div class="mt-0.5 flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400">
+                  <span x-text="s.name ? fmtDate(s.created) : trackLabel(s.tracks)"></span>
+                  <template x-if="s.duration"><span>· <span x-text="fmtDuration(s.duration)"></span></span></template>
+                  <template x-if="s.speakers.length > 1"><span>· <span x-text="s.speakers.length"></span> speakers</span></template>
+                </div>
+              </a>
+            </li>
+          </template>
+        </ul>
+      </nav>
+    </aside>
+
+    <!-- Main -->
+    <main class="min-h-0 flex-1 overflow-y-auto">
+
+      <!-- ===================== RECORD VIEW ===================== -->
+      <section x-show="view === 'record'" class="mx-auto max-w-2xl px-4 py-8 sm:py-12">
+
+        <!-- Idle -->
+        <div x-show="!recording.active">
+          <h1 class="text-2xl font-semibold tracking-tight">New recording</h1>
+          <p class="mt-1 text-sm text-slate-500 dark:text-slate-400">Choose what to capture, then start your meeting. You can leave this page open or closed — recording happens in the background.</p>
+
+          <div class="mt-6 grid gap-3 sm:grid-cols-2">
+            <button type="button" @click="rec.system = !rec.system"
+                    class="rounded-xl border-2 p-4 text-left transition-colors"
+                    :class="rec.system ? 'border-indigo-500 bg-indigo-50/60 dark:bg-indigo-500/10' : 'border-slate-200 bg-white hover:border-slate-300 dark:border-slate-800 dark:bg-slate-900 dark:hover:border-slate-700'">
+              <div class="flex items-center justify-between">
+                <span class="flex size-9 items-center justify-center rounded-lg" :class="rec.system ? 'bg-indigo-600 text-white' : 'bg-slate-100 text-slate-500 dark:bg-slate-800'">
+                  <svg class="size-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H3v6h3l5 4V5z"/><path d="M15.5 8.5a5 5 0 0 1 0 7M18 6a8.5 8.5 0 0 1 0 12"/></svg>
+                </span>
+                <span class="flex size-5 items-center justify-center rounded-full border-2" :class="rec.system ? 'border-indigo-600 bg-indigo-600 text-white' : 'border-slate-300 dark:border-slate-600'">
+                  <svg x-show="rec.system" class="size-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5 9-10"/></svg>
+                </span>
+              </div>
+              <div class="mt-3 font-semibold">System audio</div>
+              <p class="mt-0.5 text-sm text-slate-500 dark:text-slate-400">Everything your Mac plays — Zoom, Teams, Meet, a browser tab. This is where the other people are.</p>
+            </button>
+
+            <div class="rounded-xl border-2 p-4 transition-colors"
+                 :class="rec.mic ? 'border-indigo-500 bg-indigo-50/60 dark:bg-indigo-500/10' : 'border-slate-200 bg-white hover:border-slate-300 dark:border-slate-800 dark:bg-slate-900 dark:hover:border-slate-700'">
+              <button type="button" @click="rec.mic = !rec.mic" class="block w-full text-left">
+                <div class="flex items-center justify-between">
+                  <span class="flex size-9 items-center justify-center rounded-lg" :class="rec.mic ? 'bg-indigo-600 text-white' : 'bg-slate-100 text-slate-500 dark:bg-slate-800'">
+                    <svg class="size-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>
+                  </span>
+                  <span class="flex size-5 items-center justify-center rounded-full border-2" :class="rec.mic ? 'border-indigo-600 bg-indigo-600 text-white' : 'border-slate-300 dark:border-slate-600'">
+                    <svg x-show="rec.mic" class="size-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5 9-10"/></svg>
+                  </span>
+                </div>
+                <div class="mt-3 font-semibold">Microphone</div>
+                <p class="mt-0.5 text-sm text-slate-500 dark:text-slate-400">Your own voice, kept as a separate track and labelled “Me” in the transcript.</p>
+              </button>
+              <div x-show="rec.mic" x-cloak class="mt-3 flex items-center gap-2">
+                <select x-model="rec.device" class="min-w-0 flex-1 rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-sm dark:border-slate-700 dark:bg-slate-900">
+                  <template x-for="d in (health?.mic_devices ?? [])" :key="d.index">
+                    <option :value="String(d.index)" x-text="d.name + (d.default ? ' (default)' : '')"></option>
+                  </template>
+                </select>
+                <button type="button" @click="loadHealth(true)" title="Rescan input devices" class="rounded-lg border border-slate-300 p-1.5 text-slate-500 hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800">
+                  <svg class="size-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12a8 8 0 1 1-2.3-5.7M20 4v5h-5"/></svg>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div x-show="rec.mic" x-cloak class="mt-3 flex gap-2 rounded-lg bg-sky-50 p-3 text-sm text-sky-800 dark:bg-sky-500/10 dark:text-sky-200">
+            <svg class="mt-0.5 size-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></svg>
+            <span>Wear headphones. Otherwise your microphone also re-records everyone else through your speakers (duplicates are detected and removed, but it's less accurate).</span>
+          </div>
+
+          <div class="mt-6 space-y-4">
+            <label class="block">
+              <span class="text-sm font-medium">Name <span class="font-normal text-slate-400">(optional)</span></span>
+              <input type="text" x-model="rec.name" maxlength="80" placeholder="e.g. Weekly loyalty platform sync"
+                     @keydown.enter="canStart && startRecording()"
+                     class="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm placeholder:text-slate-400 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/30 dark:border-slate-700 dark:bg-slate-900">
+            </label>
+            <label class="flex items-start gap-3">
+              <input type="checkbox" x-model="rec.auto" class="mt-0.5 size-4 shrink-0 rounded border-slate-300 text-indigo-600 accent-indigo-600">
+              <span class="text-sm">
+                <span class="font-medium">Transcribe automatically when I stop</span>
+                <span class="block text-slate-500 dark:text-slate-400">Uses the options from your last processing run.</span>
+              </span>
+            </label>
+          </div>
+
+          <div x-show="rec.error" x-cloak class="mt-5 flex gap-2 rounded-lg bg-rose-50 p-3 text-sm text-rose-800 dark:bg-rose-500/10 dark:text-rose-200">
+            <svg class="mt-0.5 size-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v6M12 16.5h.01"/></svg>
+            <span class="whitespace-pre-line" x-text="rec.error"></span>
+          </div>
+
+          <button type="button" @click="startRecording()" :disabled="!canStart"
+                  class="mt-6 flex w-full items-center justify-center gap-2.5 rounded-xl bg-rose-600 px-5 py-3.5 text-base font-semibold text-white shadow-sm transition-colors hover:bg-rose-500 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-rose-600 disabled:cursor-not-allowed disabled:opacity-50">
+            <svg x-show="rec.starting" class="size-5 animate-spin" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="9" stroke="currentColor" stroke-opacity=".3" stroke-width="3"/><path d="M21 12a9 9 0 0 0-9-9" stroke="currentColor" stroke-width="3" stroke-linecap="round"/></svg>
+            <span x-show="!rec.starting" class="size-3 rounded-full bg-white"></span>
+            <span x-text="rec.starting ? 'Starting…' : (rec.system || rec.mic ? 'Start recording' : 'Choose at least one source')"></span>
+          </button>
+        </div>
+
+        <!-- Recording in progress -->
+        <div x-show="recording.active" x-cloak>
+          <div class="rounded-2xl border border-rose-200 bg-white p-6 shadow-sm dark:border-rose-500/30 dark:bg-slate-900 sm:p-8">
+            <div class="flex items-center justify-center gap-2 text-sm font-semibold uppercase tracking-widest text-rose-600 dark:text-rose-400">
+              <span class="size-2.5 animate-pulse rounded-full bg-rose-500"></span> Recording
+            </div>
+            <div class="mt-3 text-center font-mono text-6xl font-light tabular-nums tracking-tight" x-text="fmtClock(recording.elapsed || 0)"></div>
+
+            <div class="mx-auto mt-8 max-w-md space-y-4">
+              <template x-for="src in (recording.sources || [])" :key="src.name">
+                <div>
+                  <div class="mb-1 flex items-center justify-between text-sm">
+                    <span class="font-medium" x-text="sourceLabel(src.name)"></span>
+                    <span class="text-xs" :class="src.alive ? 'text-slate-400' : 'text-rose-600'" x-text="src.alive ? 'Listening' : 'Stopped'"></span>
+                  </div>
+                  <div class="h-2.5 overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
+                    <div class="h-full rounded-full transition-[width] duration-100" :class="meterColor(src.level)" :style="`width: ${meterPct(src.level)}%`"></div>
+                  </div>
+                  <p x-show="sourceWarning(src)" x-cloak class="mt-2 rounded-lg bg-amber-50 p-2.5 text-xs text-amber-800 dark:bg-amber-500/10 dark:text-amber-200" x-text="sourceWarning(src)"></p>
+                </div>
+              </template>
+            </div>
+
+            <button type="button" @click="stopRecording()" :disabled="rec.stopping"
+                    class="mt-8 flex w-full items-center justify-center gap-2.5 rounded-xl bg-slate-900 px-5 py-3.5 text-base font-semibold text-white transition-colors hover:bg-slate-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900 disabled:opacity-60 dark:bg-white dark:text-slate-900 dark:hover:bg-slate-200">
+              <svg x-show="rec.stopping" class="size-5 animate-spin" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="9" stroke="currentColor" stroke-opacity=".3" stroke-width="3"/><path d="M21 12a9 9 0 0 0-9-9" stroke="currentColor" stroke-width="3" stroke-linecap="round"/></svg>
+              <span x-show="!rec.stopping" class="size-3 rounded-sm bg-current"></span>
+              <span x-text="rec.stopping ? 'Saving…' : 'Stop recording'"></span>
+            </button>
+            <p class="mt-4 text-center text-xs text-slate-400">Recording continues in the background even if you close this tab.</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- ===================== SESSION VIEW ===================== -->
+      <section x-show="view === 'session'" x-cloak class="mx-auto max-w-4xl px-4 py-6 sm:py-8">
+        <template x-if="session">
+          <div>
+            <a href="#/" class="mb-3 inline-flex items-center gap-1 text-sm text-slate-500 hover:text-slate-900 md:hidden dark:text-slate-400 dark:hover:text-white">
+              <svg class="size-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 6l-6 6 6 6"/></svg> All recordings
+            </a>
+
+            <!-- Title + actions -->
+            <div class="flex flex-wrap items-start justify-between gap-4">
+              <div class="min-w-0">
+                <h1 class="truncate text-2xl font-semibold tracking-tight" x-text="title(session)"></h1>
+                <p class="mt-1 flex flex-wrap items-center gap-x-2 text-sm text-slate-500 dark:text-slate-400">
+                  <span x-text="fmtDate(session.created)"></span>
+                  <template x-if="session.duration"><span>· <span x-text="fmtDuration(session.duration)"></span></span></template>
+                  <span>· <span x-text="trackLabel(session.tracks)"></span></span>
+                  <template x-if="session.language"><span>· <span class="uppercase" x-text="session.language"></span></span></template>
+                </p>
+              </div>
+              <div class="flex flex-wrap items-center gap-2">
+                <button type="button" @click="openProcess()" :disabled="jobRunning || session.status === 'empty'"
+                        class="inline-flex items-center gap-2 rounded-lg bg-indigo-600 px-3.5 py-2 text-sm font-semibold text-white shadow-sm hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-50">
+                  <svg class="size-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 4l14 8-14 8V4z" fill="currentColor"/></svg>
+                  <span x-text="hasRaw ? 'Re-process' : 'Transcribe'"></span>
+                </button>
+                <template x-if="hasRaw">
+                  <div class="flex items-center gap-2">
+                    <button type="button" @click="copyTranscript()" class="inline-flex items-center gap-2 rounded-lg border border-slate-300 px-3 py-2 text-sm font-medium hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800">
+                      <svg class="size-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg>
+                      Copy
+                    </button>
+                    <details class="relative" @click.outside="$el.open = false">
+                      <summary class="inline-flex list-none items-center gap-2 rounded-lg border border-slate-300 px-3 py-2 text-sm font-medium hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800 [&::-webkit-details-marker]:hidden">
+                        <svg class="size-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v12M7 11l5 5 5-5M4 20h16"/></svg>
+                        Download
+                      </summary>
+                      <div class="absolute right-0 z-20 mt-1 w-60 overflow-hidden rounded-lg border border-slate-200 bg-white py-1 text-sm shadow-lg dark:border-slate-700 dark:bg-slate-900">
+                        <template x-if="session.status === 'cleaned'">
+                          <div>
+                            <a :href="`/api/sessions/${sid}/export?kind=cleaned&format=md`" download class="block px-3 py-2 hover:bg-slate-50 dark:hover:bg-slate-800">Cleaned transcript <span class="text-slate-400">.md</span></a>
+                            <a :href="`/api/sessions/${sid}/export?kind=cleaned&format=json`" download class="block px-3 py-2 hover:bg-slate-50 dark:hover:bg-slate-800">Cleaned, structured <span class="text-slate-400">.json</span></a>
+                          </div>
+                        </template>
+                        <a :href="`/api/sessions/${sid}/export?kind=raw&format=md`" download class="block px-3 py-2 hover:bg-slate-50 dark:hover:bg-slate-800">Whisper original <span class="text-slate-400">.md</span></a>
+                        <a :href="`/api/sessions/${sid}/export?kind=raw&format=json`" download class="block px-3 py-2 hover:bg-slate-50 dark:hover:bg-slate-800">Whisper original <span class="text-slate-400">.json</span></a>
+                      </div>
+                    </details>
+                  </div>
+                </template>
+                <button type="button" @click="confirmDelete = true" title="Move to Trash" class="rounded-lg border border-slate-300 p-2 text-slate-500 hover:border-rose-300 hover:bg-rose-50 hover:text-rose-600 dark:border-slate-700 dark:hover:border-rose-500/40 dark:hover:bg-rose-500/10">
+                  <svg class="size-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6"/></svg>
+                </button>
+              </div>
+            </div>
+
+            <!-- Audio player -->
+            <div class="mt-5 rounded-xl border border-slate-200 bg-white p-3 dark:border-slate-800 dark:bg-slate-900" x-show="session.tracks.length">
+              <audio x-ref="player" controls preload="metadata" class="h-10 w-full" :src="`/api/sessions/${sid}/audio`" @timeupdate="onTimeUpdate()"></audio>
+            </div>
+
+            <!-- Job progress -->
+            <template x-if="myJob">
+              <div class="mt-5 rounded-xl border p-4"
+                   :class="{
+                     'border-indigo-200 bg-indigo-50/60 dark:border-indigo-500/30 dark:bg-indigo-500/10': ['queued','running'].includes(myJob.state),
+                     'border-emerald-200 bg-emerald-50/60 dark:border-emerald-500/30 dark:bg-emerald-500/10': myJob.state === 'done',
+                     'border-rose-200 bg-rose-50/60 dark:border-rose-500/30 dark:bg-rose-500/10': myJob.state === 'error',
+                     'border-slate-200 bg-slate-50 dark:border-slate-700 dark:bg-slate-900': myJob.state === 'cancelled'}">
+                <div class="flex items-center justify-between gap-3">
+                  <div class="flex items-center gap-2.5 text-sm font-semibold">
+                    <svg x-show="['queued','running'].includes(myJob.state)" class="size-4 animate-spin text-indigo-600" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="9" stroke="currentColor" stroke-opacity=".25" stroke-width="3"/><path d="M21 12a9 9 0 0 0-9-9" stroke="currentColor" stroke-width="3" stroke-linecap="round"/></svg>
+                    <svg x-show="myJob.state === 'done'" class="size-4 text-emerald-600" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5 9-10"/></svg>
+                    <svg x-show="myJob.state === 'error'" class="size-4 text-rose-600" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>
+                    <span x-text="myJob.cancelling ? 'Cancelling…' : myJob.state === 'done' ? 'Finished' : myJob.state === 'error' ? 'Something went wrong' : myJob.state === 'cancelled' ? 'Cancelled' : myJob.label"></span>
+                    <span class="font-normal tabular-nums text-slate-500 dark:text-slate-400" x-text="fmtClock(myJob.elapsed)"></span>
+                  </div>
+                  <div class="flex items-center gap-2">
+                    <button x-show="['queued','running'].includes(myJob.state)" type="button" @click="cancelJob()" :disabled="myJob.cancelling" class="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium hover:bg-slate-50 disabled:opacity-50 dark:border-slate-600 dark:bg-slate-800 dark:hover:bg-slate-700">Cancel</button>
+                    <button x-show="!['queued','running'].includes(myJob.state)" type="button" @click="dismissedJob = myJob.id" class="rounded-lg p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200" title="Dismiss">
+                      <svg class="size-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>
+                    </button>
+                  </div>
+                </div>
+                <p x-show="myJob.error" class="mt-2 whitespace-pre-line text-sm text-rose-700 dark:text-rose-300" x-text="myJob.error"></p>
+                <ul class="mt-3 space-y-2" x-show="myJob.activities.length">
+                  <template x-for="a in myJob.activities" :key="a.label">
+                    <li>
+                      <div class="mb-1 flex items-center justify-between text-xs text-slate-600 dark:text-slate-300">
+                        <span x-text="a.label"></span><span class="tabular-nums" x-text="Math.round(a.fraction * 100) + '%'"></span>
+                      </div>
+                      <div class="h-1.5 overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
+                        <div class="h-full rounded-full transition-[width] duration-300" :class="a.fraction >= 1 ? 'bg-emerald-500' : 'bg-indigo-500'" :style="`width: ${Math.round(a.fraction * 100)}%`"></div>
+                      </div>
+                    </li>
+                  </template>
+                </ul>
+                <p x-show="['queued','running'].includes(myJob.state)" class="mt-3 text-xs text-slate-500 dark:text-slate-400">This can take a while for long meetings. You can close this tab; processing keeps running.</p>
+              </div>
+            </template>
+
+            <!-- Not transcribed yet -->
+            <template x-if="!hasRaw && !myJob">
+              <div class="mt-6 rounded-xl border border-dashed border-slate-300 px-6 py-12 text-center dark:border-slate-700">
+                <p class="font-medium" x-text="session.status === 'empty' ? 'This recording has no audio.' : 'Not transcribed yet'"></p>
+                <p class="mt-1 text-sm text-slate-500 dark:text-slate-400" x-show="session.status !== 'empty'">Transcribe it to get a searchable transcript with speakers.</p>
+                <button x-show="session.status !== 'empty'" type="button" @click="openProcess()" class="mt-4 rounded-lg bg-indigo-600 px-4 py-2 text-sm font-semibold text-white hover:bg-indigo-500">Transcribe</button>
+              </div>
+            </template>
+
+            <!-- Transcript -->
+            <template x-if="transcript">
+              <div class="mt-6">
+                <!-- Speakers -->
+                <div class="flex flex-wrap items-center gap-2" x-show="speakerStats().length">
+                  <template x-for="sp in speakerStats()" :key="sp.name">
+                    <div class="flex items-center gap-1 rounded-full py-1 pl-3 pr-1.5 text-sm font-medium ring-1 transition-opacity"
+                         :class="[speakerStyle(sp.name).chip, speakerFilter && speakerFilter !== sp.name ? 'opacity-40' : '']">
+                      <template x-if="renaming !== sp.name">
+                        <div class="flex items-center gap-1.5">
+                          <button type="button" @click="toggleSpeaker(sp.name)" class="flex items-center gap-1.5" :title="speakerFilter === sp.name ? 'Show everyone' : 'Show only ' + sp.name">
+                            <span class="size-2 rounded-full" :class="speakerStyle(sp.name).dot"></span>
+                            <span x-text="sp.name"></span>
+                            <span class="text-xs font-normal opacity-70" x-text="sp.pct + '%'"></span>
+                          </button>
+                          <button type="button" @click="startRename(sp.name)" class="rounded-full p-1 opacity-60 hover:bg-black/5 hover:opacity-100 dark:hover:bg-white/10" title="Rename (use an existing name to merge two speakers)">
+                            <svg class="size-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20l4-1 11-11a2.1 2.1 0 0 0-3-3L5 16l-1 4z"/></svg>
+                          </button>
+                        </div>
+                      </template>
+                      <template x-if="renaming === sp.name">
+                        <input x-init="$nextTick(() => { $el.focus(); $el.select(); })" type="text" x-model="renameValue" maxlength="40"
+                               @keydown.enter.prevent="commitRename()" @keydown.escape.stop="renaming = null" @blur="commitRename()"
+                               class="w-36 rounded-full bg-white px-2.5 py-0.5 text-sm text-slate-900 outline-none ring-2 ring-indigo-500 dark:bg-slate-900 dark:text-white">
+                      </template>
+                    </div>
+                  </template>
+                </div>
+
+                <!-- Toolbar -->
+                <div class="sticky top-0 z-10 -mx-4 mt-4 flex flex-wrap items-center gap-3 border-b border-slate-200 bg-slate-50/90 px-4 py-2.5 backdrop-blur dark:border-slate-800 dark:bg-slate-950/90">
+                  <div class="relative min-w-48 flex-1">
+                    <svg class="pointer-events-none absolute left-2.5 top-1/2 size-4 -translate-y-1/2 text-slate-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg>
+                    <input type="search" x-model.debounce.200ms="q" placeholder="Search…"
+                           @keydown.enter.prevent="stepMatch($event.shiftKey ? -1 : 1)"
+                           class="block w-full rounded-lg border border-slate-300 bg-white py-1.5 pl-8 pr-24 text-sm placeholder:text-slate-400 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/30 dark:border-slate-700 dark:bg-slate-900">
+                    <div x-show="q.trim()" x-cloak class="absolute right-1.5 top-1/2 flex -translate-y-1/2 items-center gap-0.5 text-xs text-slate-500">
+                      <span class="px-1 tabular-nums" x-text="matchList.length ? (matchPos + 1) + ' / ' + matchList.length : 'No matches'"></span>
+                      <button type="button" @click="stepMatch(-1)" :disabled="!matchList.length" class="rounded p-1 hover:bg-slate-100 disabled:opacity-30 dark:hover:bg-slate-800" title="Previous (Shift+Enter)"><svg class="size-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M6 15l6-6 6 6"/></svg></button>
+                      <button type="button" @click="stepMatch(1)" :disabled="!matchList.length" class="rounded p-1 hover:bg-slate-100 disabled:opacity-30 dark:hover:bg-slate-800" title="Next (Enter)"><svg class="size-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg></button>
+                    </div>
+                  </div>
+
+                  <div x-show="transcript.kind === 'cleaned'" class="flex rounded-lg bg-slate-200/70 p-0.5 text-xs font-medium dark:bg-slate-800">
+                    <button type="button" @click="tview = 'cleaned'" class="rounded-md px-2.5 py-1" :class="tview === 'cleaned' ? 'bg-white shadow-sm dark:bg-slate-600' : 'text-slate-500 dark:text-slate-400'">Cleaned</button>
+                    <button type="button" @click="tview = 'original'" class="rounded-md px-2.5 py-1" :class="tview === 'original' ? 'bg-white shadow-sm dark:bg-slate-600' : 'text-slate-500 dark:text-slate-400'" title="What Whisper heard, before the AI clean-up">Original</button>
+                  </div>
+
+                  <label class="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300">
+                    <input type="checkbox" x-model="follow" class="size-3.5 rounded accent-indigo-600"> Follow playback
+                  </label>
+                </div>
+
+                <p x-show="transcript.kind === 'raw'" class="mt-3 rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-800 dark:bg-amber-500/10 dark:text-amber-200">
+                  This is the raw Whisper transcript. Use <strong>Re-process</strong> to clean it up with Ollama.
+                </p>
+
+                <!-- Turns -->
+                <div class="mt-4 space-y-5 pb-16">
+                  <template x-for="(turn, ti) in visibleTurns()" :key="ti + '-' + turn.start">
+                    <div class="flex gap-3">
+                      <div class="flex size-9 shrink-0 items-center justify-center rounded-full text-xs font-semibold" :class="speakerStyle(turn.speaker).avatar" x-text="initials(turn.speaker)"></div>
+                      <div class="min-w-0 flex-1">
+                        <div class="flex items-baseline gap-2">
+                          <span class="text-sm font-semibold" :class="speakerStyle(turn.speaker).text" x-text="turn.speaker || 'Unknown speaker'"></span>
+                          <button type="button" @click="seek(turn.start)" class="font-mono text-xs text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-400" x-text="fmtClock(turn.start)" title="Play from here"></button>
+                        </div>
+                        <p class="mt-0.5 leading-relaxed">
+                          <template x-for="seg in turn.segs" :key="seg.i">
+                            <span :id="'seg-' + seg.i" @click="seek(seg.start)" :title="segTitle(seg)"
+                                  class="-mx-0.5 cursor-pointer rounded px-0.5 py-0.5 transition-colors hover:bg-slate-200/60 dark:hover:bg-slate-800"
+                                  :class="{
+                                    'bg-indigo-100 dark:bg-indigo-500/25': activeSeg === seg.i,
+                                    'underline decoration-amber-500 decoration-dotted underline-offset-4': seg.status === 'fallback' && tview === 'cleaned',
+                                    'ring-2 ring-amber-400': q.trim() && matchList[matchPos] === seg.i }"
+                                  x-html="hl(seg) + ' '"></span>
+                          </template>
+                        </p>
+                      </div>
+                    </div>
+                  </template>
+                  <p x-show="!visibleTurns().length" class="py-8 text-center text-sm text-slate-500">No speech was found in this recording.</p>
+                </div>
+              </div>
+            </template>
+          </div>
+        </template>
+      </section>
+    </main>
+  </div>
+
+  <!-- ===================== PROCESS DIALOG ===================== -->
+  <div x-show="showProcess" x-cloak x-transition.opacity class="fixed inset-0 z-40 flex items-end justify-center bg-slate-900/50 p-0 sm:items-center sm:p-4" @click.self="showProcess = false">
+    <div class="flex max-h-[92vh] w-full max-w-xl flex-col overflow-hidden rounded-t-2xl bg-white shadow-xl sm:rounded-2xl dark:bg-slate-900" role="dialog" aria-modal="true" aria-labelledby="process-title">
+      <div class="flex items-center justify-between border-b border-slate-200 px-5 py-4 dark:border-slate-800">
+        <h2 id="process-title" class="text-lg font-semibold">Process recording</h2>
+        <button type="button" @click="showProcess = false" class="rounded-lg p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200" aria-label="Close">
+          <svg class="size-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>
+        </button>
+      </div>
+
+      <div class="space-y-5 overflow-y-auto px-5 py-5">
+        <!-- Steps -->
+        <fieldset class="space-y-2.5">
+          <label class="flex items-start gap-3">
+            <input type="checkbox" x-model="proc.transcribe" :disabled="!hasRaw" class="mt-0.5 size-4 shrink-0 rounded accent-indigo-600">
+            <span class="text-sm"><span class="font-medium">Transcribe &amp; identify speakers</span>
+              <span class="block text-slate-500 dark:text-slate-400">Speech to text with Whisper, then work out who said what. Runs on this Mac.</span></span>
+          </label>
+          <label class="flex items-start gap-3">
+            <input type="checkbox" x-model="proc.refine" :disabled="!hasRaw && !proc.transcribe" class="mt-0.5 size-4 shrink-0 rounded accent-indigo-600">
+            <span class="text-sm"><span class="font-medium">Clean up with Ollama</span>
+              <span class="block text-slate-500 dark:text-slate-400">A local AI model fixes misheard names and terms. It never changes who said what or when.</span></span>
+          </label>
+        </fieldset>
+
+        <div x-show="refineBlocked" x-cloak class="rounded-lg bg-rose-50 p-3 text-sm text-rose-800 dark:bg-rose-500/10 dark:text-rose-200">
+          <strong>Ollama isn't running.</strong> Open the Ollama app (or run <code class="rounded bg-rose-100 px-1 dark:bg-rose-500/20">ollama serve</code>), then reopen this dialog — or untick the clean-up step.
+        </div>
+
+        <div class="grid gap-4 sm:grid-cols-2">
+          <label class="block" x-show="proc.transcribe">
+            <span class="text-sm font-medium">Language</span>
+            <select x-model="proc.language" class="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-900">
+              <template x-for="l in languages" :key="l[0]"><option :value="l[0]" x-text="l[1]"></option></template>
+            </select>
+            <span class="mt-1 block text-xs text-slate-500">Choosing it is more reliable than auto-detect.</span>
+          </label>
+          <label class="block" x-show="proc.transcribe">
+            <span class="text-sm font-medium">Other people speaking</span>
+            <input type="number" min="1" max="20" x-model="proc.speakers" placeholder="Auto-detect" class="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm placeholder:text-slate-400 dark:border-slate-700 dark:bg-slate-900">
+            <span class="mt-1 block text-xs text-slate-500">Not counting you. Setting it improves accuracy.</span>
+          </label>
+        </div>
+
+        <label class="block">
+          <span class="text-sm font-medium">What's this meeting about? <span class="font-normal text-slate-400">(optional)</span></span>
+          <textarea x-model="proc.context" rows="2" maxlength="1000" placeholder="e.g. Weekly sync of the loyalty platform team" class="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm placeholder:text-slate-400 dark:border-slate-700 dark:bg-slate-900"></textarea>
+        </label>
+        <label class="block">
+          <span class="text-sm font-medium">Names &amp; terms <span class="font-normal text-slate-400">(optional, one per line)</span></span>
+          <textarea x-model="proc.glossary" rows="3" placeholder="Kobie&#10;Kubernetes&#10;María García" class="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-sm placeholder:text-slate-400 dark:border-slate-700 dark:bg-slate-900"></textarea>
+          <span class="mt-1 block text-xs text-slate-500">People, products and acronyms spelled the way you want them.</span>
+        </label>
+
+        <details class="rounded-lg border border-slate-200 dark:border-slate-800">
+          <summary class="cursor-pointer select-none px-3 py-2.5 text-sm font-medium">Advanced</summary>
+          <div class="space-y-4 border-t border-slate-200 px-3 py-4 dark:border-slate-800">
+            <label class="block" x-show="proc.transcribe">
+              <span class="text-sm font-medium">Whisper model</span>
+              <select x-model="proc.model" class="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-900">
+                <template x-for="m in (health?.whisper_models ?? [])" :key="m.name">
+                  <option :value="m.name" x-text="m.name + ' — ' + (m.downloaded ? 'downloaded' : 'downloads ' + m.size + ' on first use')"></option>
+                </template>
+              </select>
+              <span class="mt-1 block text-xs text-slate-500">Bigger is more accurate but slower. <em>large-v3-turbo</em> is a good default.</span>
+            </label>
+            <label class="block" x-show="proc.refine">
+              <span class="text-sm font-medium">Ollama model</span>
+              <select x-model="proc.ollama_model" class="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-900">
+                <template x-for="m in [...new Set([proc.ollama_model, ...(health?.ollama?.models ?? [])])].filter(Boolean)" :key="m"><option :value="m" x-text="m"></option></template>
+              </select>
+            </label>
+            <label class="block" x-show="proc.transcribe">
+              <span class="text-sm font-medium">Name for your microphone</span>
+              <input type="text" x-model="proc.me" maxlength="40" class="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-900">
+            </label>
+            <label class="flex items-start gap-3" x-show="proc.refine">
+              <input type="checkbox" x-model="proc.think" class="mt-0.5 size-4 shrink-0 rounded accent-indigo-600">
+              <span class="text-sm"><span class="font-medium">Let the AI “think” first</span>
+                <span class="block text-slate-500 dark:text-slate-400">About 20× slower, and in testing it rewrote people's words more. Leave off unless you have a reason.</span></span>
+            </label>
+            <label class="flex items-start gap-3" x-show="proc.transcribe">
+              <input type="checkbox" :checked="proc.device === 'mps'" @change="proc.device = $event.target.checked ? 'mps' : 'cpu'" class="mt-0.5 size-4 shrink-0 rounded accent-indigo-600">
+              <span class="text-sm"><span class="font-medium">Use the Apple GPU <span class="rounded bg-amber-100 px-1.5 py-0.5 text-[11px] font-semibold text-amber-800 dark:bg-amber-500/20 dark:text-amber-200">experimental</span></span>
+                <span class="block text-slate-500 dark:text-slate-400">May be faster; less proven than the default.</span></span>
+            </label>
+          </div>
+        </details>
+
+        <p x-show="processError" x-cloak class="whitespace-pre-line rounded-lg bg-rose-50 p-3 text-sm text-rose-800 dark:bg-rose-500/10 dark:text-rose-200" x-text="processError"></p>
+      </div>
+
+      <div class="flex items-center justify-between gap-3 border-t border-slate-200 bg-slate-50 px-5 py-4 dark:border-slate-800 dark:bg-slate-900/60">
+        <p class="text-xs text-slate-500" x-show="proc.transcribe && modelInfo && !modelInfo.downloaded" x-cloak>First run downloads the <strong x-text="proc.model"></strong> model (<span x-text="modelInfo?.size"></span>).</p>
+        <span x-show="!(proc.transcribe && modelInfo && !modelInfo.downloaded)"></span>
+        <div class="flex gap-2">
+          <button type="button" @click="showProcess = false" class="rounded-lg border border-slate-300 px-4 py-2 text-sm font-medium hover:bg-white dark:border-slate-700 dark:hover:bg-slate-800">Cancel</button>
+          <button type="button" @click="startProcess()" :disabled="processing || refineBlocked || !(proc.transcribe || proc.refine)"
+                  class="inline-flex items-center gap-2 rounded-lg bg-indigo-600 px-4 py-2 text-sm font-semibold text-white hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-50">
+            <svg x-show="processing" class="size-4 animate-spin" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="9" stroke="currentColor" stroke-opacity=".3" stroke-width="3"/><path d="M21 12a9 9 0 0 0-9-9" stroke="currentColor" stroke-width="3" stroke-linecap="round"/></svg>
+            Start
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ===================== DELETE CONFIRM ===================== -->
+  <div x-show="confirmDelete" x-cloak x-transition.opacity class="fixed inset-0 z-40 flex items-center justify-center bg-slate-900/50 p-4" @click.self="confirmDelete = false">
+    <div class="w-full max-w-sm rounded-2xl bg-white p-6 shadow-xl dark:bg-slate-900" role="alertdialog" aria-modal="true">
+      <h2 class="text-lg font-semibold">Move to Trash?</h2>
+      <p class="mt-2 text-sm text-slate-500 dark:text-slate-400">The recording and its transcripts move to your Mac's Trash. You can still get them back from there.</p>
+      <div class="mt-5 flex justify-end gap-2">
+        <button type="button" @click="confirmDelete = false" class="rounded-lg border border-slate-300 px-4 py-2 text-sm font-medium hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800">Cancel</button>
+        <button type="button" @click="deleteSession()" class="rounded-lg bg-rose-600 px-4 py-2 text-sm font-semibold text-white hover:bg-rose-500">Move to Trash</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ===================== DROP OVERLAY ===================== -->
+  <div x-show="dragging" x-cloak class="fixed inset-0 z-50 flex items-center justify-center bg-indigo-600/90 p-8 text-white"
+       @dragover.prevent @dragleave.self="dragging = false" @drop.prevent="onDrop($event)">
+    <div class="rounded-3xl border-4 border-dashed border-white/70 px-12 py-16 text-center">
+      <svg class="mx-auto size-12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V4M7 9l5-5 5 5M4 20h16"/></svg>
+      <p class="mt-3 text-2xl font-semibold">Drop an audio file to import it</p>
+      <p class="mt-1 text-white/80">m4a, mp3, wav, mp4, mov…</p>
+    </div>
+  </div>
+
+  <!-- ===================== TOASTS ===================== -->
+  <div class="pointer-events-none fixed bottom-4 right-4 z-50 flex w-full max-w-sm flex-col gap-2" aria-live="polite">
+    <template x-for="t in toasts" :key="t.id">
+      <div x-transition class="pointer-events-auto rounded-lg border px-4 py-3 text-sm shadow-lg"
+           :class="{
+             'border-emerald-200 bg-emerald-50 text-emerald-900 dark:border-emerald-500/30 dark:bg-emerald-950 dark:text-emerald-100': t.kind === 'success',
+             'border-rose-200 bg-rose-50 text-rose-900 dark:border-rose-500/30 dark:bg-rose-950 dark:text-rose-100': t.kind === 'error',
+             'border-amber-200 bg-amber-50 text-amber-900 dark:border-amber-500/30 dark:bg-amber-950 dark:text-amber-100': t.kind === 'warn',
+             'border-slate-200 bg-white text-slate-800 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100': t.kind === 'info' }"
+           x-text="t.text"></div>
+    </template>
+  </div>
+</div>
+</body>
+</html>

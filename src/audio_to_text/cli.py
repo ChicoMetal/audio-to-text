@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import math
 import platform
-import shutil
 import subprocess
 import tempfile
 import time
@@ -17,8 +16,7 @@ from rich.progress import BarColumn, Progress, TextColumn, TimeElapsedColumn
 from rich.table import Table
 from rich.text import Text
 
-from . import helper, pipeline, recorder, refine
-from .audio import mix_tracks, peak_level
+from . import helper, pipeline, recorder, recording, refine
 from .session import Session, list_sessions, recordings_root, resolve_target
 from .transcribe import DEFAULT_WHISPER_MODEL
 from .transcript import format_ts
@@ -75,21 +73,10 @@ def record(
         raise _fail("Nothing to record: enable --system and/or --mic.")
 
     session = Session.create(recordings_root(out_dir), name)
-    recorders: list = []
     device = int(mic_device) if mic_device and mic_device.isdigit() else mic_device
     try:
-        if system:
-            rec = recorder.SystemRecorder(session.dir / "system.wav", session.dir / "system.log")
-            rec.start()
-            recorders.append(rec)
-        if mic:
-            rec = recorder.MicRecorder(session.dir / "mic.wav", device=device)
-            rec.start()
-            recorders.append(rec)
+        recorders = recording.start_recorders(session, system, mic, device)
     except (recorder.RecorderError, helper.HelperError) as exc:
-        for rec in recorders:
-            rec.stop()
-        shutil.rmtree(session.dir, ignore_errors=True)
         raise _fail(str(exc))
 
     console.print(f"Recording to [bold]{session.dir}[/bold] — press [bold]Ctrl+C[/bold] to stop.")
@@ -112,35 +99,12 @@ def record(
     console.print("Stopping...")
     for rec in recorders:
         rec.stop()
-    _finalise_session(session, recorders)
-
-
-def _finalise_session(session: Session, recorders: list) -> None:
-    starts = [r.started_at for r in recorders if r.started_at]
-    t0 = min(starts) if starts else 0.0
-    for rec in recorders:
-        wav = rec.wav_path
-        if not wav.exists() or wav.stat().st_size < 1000:
-            console.print(f"[yellow]Warning:[/yellow] the {rec.name} track recorded nothing.")
-            continue
-        session.meta["tracks"][rec.name] = {
-            "file": wav.name,
-            "offset": round((rec.started_at - t0) if rec.started_at else 0.0, 3),
-            "peak": round(peak_level(wav), 4),
-        }
-    tracks = session.tracks
-    if not tracks:
-        raise _fail("Nothing was recorded.")
-
-    if len(tracks) > 1:
-        mix_tracks([(session.track_path(t), tracks[t]["offset"]) for t in tracks], session.dir / "mixed.wav")
-    for rec in recorders:
-        track = tracks.get(rec.name)
-        if track and track["peak"] < pipeline.SILENT:
-            hint = ("Was anything playing? Check Screen & System Audio Recording permission (`a2t doctor --capture`)."
-                    if rec.name == "system" else "Check the input device and Microphone permission for your terminal.")
-            console.print(f"[yellow]Warning:[/yellow] the {rec.name} track is silent. {hint}")
-    session.save_meta()
+    try:
+        warnings = recording.finalize_session(session, recorders)
+    except recorder.RecorderError as exc:
+        raise _fail(str(exc))
+    for warning in warnings:
+        console.print(f"[yellow]Warning:[/yellow] {warning}")
     console.print(f"[green]Saved.[/green] Next: [bold]a2t process {session.dir}[/bold]")
 
 
@@ -287,6 +251,34 @@ def rename(
     except FileNotFoundError as exc:
         raise _fail(str(exc))
     console.print(f"[green]Renamed[/green] {', '.join(f'{a} → {b}' for a, b in mapping.items())} in {', '.join(files)}")
+
+
+# ---- web interface ----------------------------------------------------------------------------
+@app.command()
+def web(
+    port: int = typer.Option(8765, "--port", help="Port to listen on (127.0.0.1 only)."),
+    open_browser: bool = typer.Option(True, "--open/--no-open", help="Open the browser automatically."),
+    out_dir: Path = OutDir,
+):
+    """Start the web interface: record, process and read transcripts in your browser."""
+    import socket
+    import threading
+    import webbrowser
+
+    import uvicorn
+
+    from .web.server import create_app
+
+    with socket.socket() as probe:
+        if probe.connect_ex(("127.0.0.1", port)) == 0:
+            raise _fail(f"Port {port} is already in use (is `a2t web` already running?). Try --port {port + 1}.")
+
+    root = recordings_root(out_dir)
+    url = f"http://127.0.0.1:{port}"
+    console.print(f"a2t web interface: [bold]{url}[/bold]   (recordings in {root}; Ctrl+C to quit)")
+    if open_browser:
+        threading.Timer(1.0, lambda: webbrowser.open(url)).start()
+    uvicorn.run(create_app(root), host="127.0.0.1", port=port, log_level="warning")
 
 
 # ---- doctor -----------------------------------------------------------------------------------

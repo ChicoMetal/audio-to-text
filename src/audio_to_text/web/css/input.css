@@ -1,0 +1,19 @@
+@import "tailwindcss";
+@source "../static/index.html";
+@source "../static/app.js";
+
+/* Dark mode is class-based so the UI can follow the OS *or* be switched by hand (see the theme button). */
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-sans: ui-sans-serif, -apple-system, "SF Pro Text", system-ui, "Helvetica Neue", sans-serif;
+  --font-mono: ui-monospace, "SF Mono", Menlo, monospace;
+}
+
+@layer base {
+  :root { color-scheme: light; }
+  :root.dark { color-scheme: dark; }
+  [x-cloak] { display: none !important; }
+  mark { @apply rounded bg-amber-200 px-0.5 text-slate-900 dark:bg-amber-400/70; }
+  button:not(:disabled), summary, select { cursor: pointer; }
+}

@@ -85,12 +85,21 @@ def diarize(
 
     samples = decode_audio(str(audio), sampling_rate=engine.sample_rate).astype(np.float32)
 
+    stop_reason: BaseException | None = None
+
     def callback(done: int, total: int, _arg=None) -> int:
-        if on_progress:
-            on_progress(done, total)
+        nonlocal stop_reason
+        try:
+            if on_progress:
+                on_progress(done, total)
+        except BaseException as exc:  # e.g. the user cancelled: stop the engine, then re-raise below
+            stop_reason = exc
+            return 1  # non-zero tells sherpa-onnx to stop
         return 0
 
     result = engine.process(samples, callback=callback).sort_by_start_time()
+    if stop_reason:
+        raise stop_reason
     return [Turn(r.start, r.end, r.speaker) for r in result]
 
 

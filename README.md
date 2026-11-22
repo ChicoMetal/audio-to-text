@@ -31,6 +31,37 @@ Then, once:
 
 Check everything with `a2t doctor`.
 
+## Web interface
+
+Prefer clicking to typing? Start the browser UI:
+
+```bash
+a2t web              # opens http://127.0.0.1:8765
+```
+
+- **Record** system audio and/or your microphone with live level meters, a timer and warnings if a source is silent. Recording runs in the background: closing the tab doesn't stop it, and a red "Recording" pill follows you around the app.
+- **Process** with a dialog for language, number of speakers, meeting context, names/terms, and models. Optional **auto-transcribe when you stop**. Progress is shown per stage (Whisper → speaker identification → Ollama clean-up), with a Cancel button. Processing keeps running if you close the tab.
+- **Read** the transcript with speakers in colour, **search** with next/previous, **filter by speaker**, and flip between **Cleaned** and **Original** (what Whisper heard) to check the AI's edits. Sentences the AI's edit was rejected for are underlined.
+- **Listen along**: click any sentence or timestamp to jump the audio there; the current sentence is highlighted and followed.
+- **Rename speakers** in place (rename onto an existing name to **merge** two speakers that were split).
+- **Copy** the transcript (paste it into your AI tool) or **download** `.md` / `.json`, cleaned or original.
+- **Import** an audio/video file by button or by dropping it on the page. **Delete** moves a recording to the Trash (recoverable).
+- Light/dark follows macOS; the button in the header overrides it.
+
+Everything stays on your Mac. The server listens on `127.0.0.1` only (there is no option to expose it, since there is no login). It also rejects requests whose `Host` header isn't `localhost`/`127.0.0.1` and requires a custom header on every state-changing request, so a web page you happen to visit can't start recordings or read transcripts through your browser.
+
+Same `--out-dir` / `A2T_RECORDINGS_DIR` as the CLI: `a2t web --out-dir ~/Meetings`. Options: `--port`, `--no-open`.
+
+### Developing the UI
+
+The page is plain HTML + [Alpine.js](https://alpinejs.dev) (vendored, so it works offline) styled with [Tailwind CSS](https://tailwindcss.com). The compiled stylesheet `web/static/app.css` is committed, so **using** the app needs no Node. After changing classes in `index.html` / `app.js`, rebuild it:
+
+```bash
+scripts/build-css.sh          # add --watch while developing
+```
+
+That downloads the official standalone Tailwind CLI (no `npm install`) into `.tools/` and verifies its pinned SHA-256 before running it. Apple Silicon only, as written.
+
 ## Usage
 
 ```bash
@@ -101,6 +132,7 @@ src/audio_to_text/
   recorder.py    system + microphone recorders      pipeline.py   transcribe / diarize / refine a session
   transcribe.py  faster-whisper wrapper             refine.py     Ollama cleanup + faithfulness checks
   diarize.py     who-spoke-when + word assignment   transcript.py  data model, merge, rendering
+  recording.py   start/finish a recording (CLI + web)  web/   FastAPI server, Alpine.js + Tailwind UI
   cli.py         `a2t` commands
 tests/           pytest suite (`pytest -q`)
 ```

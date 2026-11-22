@@ -7,12 +7,12 @@ from typing import Callable
 
 from . import diarize as diarize_mod
 from . import refine as refine_mod
+from .audio import SILENT
 from .session import Session
 from .transcribe import Transcriber, build_prompt
 from .transcript import Segment, drop_echo, format_ts, load_json, render_markdown, save_json
 
 TRACK_ORDER = ["system", "mic", "audio"]
-SILENT = 0.002  # peak below this (~ -54 dBFS) means nothing was captured
 
 Progress = Callable[[str, float, float], None]
 

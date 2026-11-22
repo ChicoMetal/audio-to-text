@@ -81,6 +81,9 @@ class SystemRecorder:
     def take_level(self) -> float:
         return self._level
 
+    def is_alive(self) -> bool:
+        return bool(self._proc and self._proc.poll() is None)
+
     def stop(self) -> None:
         if self._proc and self._proc.poll() is None:
             self._proc.send_signal(signal.SIGINT)
@@ -136,6 +139,9 @@ class MicRecorder:
         level, self._level = self._level, 0.0
         return level
 
+    def is_alive(self) -> bool:
+        return bool(self._stream and self._stream.active)
+
     def stop(self) -> None:
         if self._stream:
             self._stream.stop()
@@ -145,7 +151,14 @@ class MicRecorder:
             self._writer.join(timeout=10)
 
 
-def list_input_devices() -> list[dict]:
+def list_input_devices(refresh: bool = False) -> list[dict]:
+    """Microphones. `refresh=True` re-scans (picks up headsets plugged in later); never use while recording."""
+    if refresh:
+        try:
+            sd._terminate()
+            sd._initialize()
+        except Exception:
+            pass
     default = sd.default.device[0]
     return [
         {"index": i, "name": d["name"], "channels": d["max_input_channels"],
