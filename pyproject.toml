@@ -1,0 +1,32 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "audio-to-text"
+version = "0.1.0"
+description = "Record macOS system audio (and optionally the microphone), transcribe it with Whisper and clean it up with a local Ollama model."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.26",
+    "sounddevice>=0.5",
+    "soundfile>=0.12",
+    "faster-whisper>=1.1",
+    "av>=11,<17",  # faster-whisper 1.2 breaks with PyAV >= 18 (removed `metadata_errors`)
+    "ollama>=0.4",
+    "typer>=0.12",
+    "rich>=13",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[project.scripts]
+a2t = "audio_to_text.cli:app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/audio_to_text"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
