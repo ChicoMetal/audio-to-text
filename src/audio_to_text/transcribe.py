@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Callable
 
-from .transcript import Segment, collapse_repeats
+from .transcript import Segment, Word, collapse_repeats
 
 DEFAULT_WHISPER_MODEL = "large-v3-turbo"
 MAX_PROMPT_CHARS = 600  # Whisper only uses ~224 tokens of prompt
@@ -57,13 +57,15 @@ class Transcriber:
             log_prob_threshold=-1.0,
             no_speech_threshold=0.6,
             initial_prompt=prompt,
+            word_timestamps=True,                  # lets us split text exactly at speaker changes
         )
 
         segments: list[Segment] = []
         for seg in raw_segments:
             text = seg.text.strip()
             if text and not (seg.no_speech_prob > 0.8 and seg.avg_logprob < -1.0):
-                segments.append(Segment(start=seg.start, end=seg.end, text=text))
+                words = [Word(w.start, w.end, w.word) for w in seg.words or []]
+                segments.append(Segment(start=seg.start, end=seg.end, text=text, words=words))
             if on_progress:
                 on_progress(seg.end, info.duration)
 

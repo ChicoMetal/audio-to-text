@@ -4,9 +4,16 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from difflib import SequenceMatcher
 from pathlib import Path
+
+
+@dataclass
+class Word:
+    start: float
+    end: float
+    text: str  # Whisper words carry their own leading space
 
 
 @dataclass
@@ -17,9 +24,11 @@ class Segment:
     speaker: str | None = None
     raw_text: str | None = None  # Whisper's original text once refined
     status: str = "raw"  # raw | refined | fallback (LLM output rejected, raw text kept)
+    words: list[Word] = field(default_factory=list, repr=False)  # transient, only used for diarization
 
     def to_dict(self) -> dict:
         d = asdict(self)
+        d.pop("words")
         d["start"], d["end"] = round(self.start, 2), round(self.end, 2)
         return d
 

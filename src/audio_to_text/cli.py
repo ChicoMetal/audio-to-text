@@ -33,13 +33,17 @@ WhisperModel = typer.Option(DEFAULT_WHISPER_MODEL, "--model", "-m", envvar="A2T_
                             help="Whisper model: tiny, base, small, medium, large-v3, large-v3-turbo...")
 Device = typer.Option("cpu", "--device", envvar="A2T_DEVICE",
                       help="cpu (default, proven) or mps (experimental Apple GPU backend).")
+Diarize = typer.Option(True, "--diarize/--no-diarize", help="Tell speakers apart (Speaker 1, Speaker 2...).")
+Speakers = typer.Option(None, "--speakers", "-s", min=1,
+                        help="Number of speakers other than you, if known. Much more accurate than auto-detecting.")
+SpeakerLabel = typer.Option("Speaker", "--speaker-label", help='Name prefix for detected speakers ("Speaker 1"...).')
 Language = typer.Option(None, "--language", "-l", help="Spoken language code (en, es...). Default: auto-detect.")
 Glossary = typer.Option(None, "--glossary", "-g", exists=True, dir_okay=False,
                         help="Text file, one term per line (names, acronyms, product names).")
 OllamaModel = typer.Option(refine.DEFAULT_OLLAMA_MODEL, "--ollama-model", "-o", envvar="A2T_OLLAMA_MODEL",
                            help="Local Ollama model used to clean the transcript.")
-Think = typer.Option(True, "--think/--no-think", envvar="A2T_THINK",
-                     help="Let reasoning models (qwen3...) think before answering: ~8x slower, much better punctuation/terms.")
+Think = typer.Option(False, "--think/--no-think", envvar="A2T_THINK",
+                     help="Let reasoning models (qwen3...) think first: ~20x slower and more likely to paraphrase.")
 OllamaHost = typer.Option(None, "--ollama-host", envvar="A2T_OLLAMA_HOST", help="Ollama URL if not the default.")
 Context = typer.Option("", "--context", "-c",
                        help='One or two sentences about the meeting, e.g. "Weekly sync of the loyalty platform team".')
@@ -161,29 +165,40 @@ def list_cmd(out_dir: Path = OutDir):
 
 
 # ---- transcribe / refine / process ------------------------------------------------------------
-def _run_transcribe(session, model, language, glossary, context, me, remote, device="cpu") -> None:
+def _run_transcribe(session, model, language, glossary, context, me, speaker_label, device="cpu",
+                    diarize=True, num_speakers=None) -> None:
     terms = pipeline.read_glossary(glossary)
     with Progress(TextColumn("{task.description}"), BarColumn(), TimeElapsedColumn(), console=console) as progress:
         tasks: dict[str, int] = {}
 
-        def on_progress(track: str, pos: float, total: float) -> None:
-            if track not in tasks:
-                tasks[track] = progress.add_task(f"Transcribing {track}", total=total)
-            progress.update(tasks[track], completed=pos, total=total)
+        def on_progress(label: str, pos: float, total: float) -> None:
+            if label not in tasks:
+                tasks[label] = progress.add_task(label, total=total)
+            progress.update(tasks[label], completed=pos, total=total)
 
         console.print(f"Loading Whisper model [bold]{model}[/bold] (downloaded on first use)...")
         segments, meta = pipeline.transcribe_session(
-            session, model, language, terms, context or None, me, remote, on_progress, device)
+            session, model, language, terms, context or None, me, speaker_label, on_progress, device,
+            diarize, num_speakers)
     for t in meta["skipped_silent_tracks"]:
         console.print(f"[yellow]Skipped silent track:[/yellow] {t}")
     if meta["echo_segments_dropped"]:
         console.print(f"Dropped {meta['echo_segments_dropped']} mic segments that were speaker echo "
                       "(use headphones to avoid this).")
+    if meta.get("diarization_error"):
+        console.print(f"[yellow]Speaker identification failed, continuing without it:[/yellow] "
+                      f"{meta['diarization_error']}")
     console.print(f"[green]Raw transcript:[/green] {session.raw_md}  ({len(segments)} segments, "
                   f"language {meta.get('language')})")
+    times = pipeline.talk_time(segments)
+    if times:
+        total = sum(times.values()) or 1
+        console.print("Speakers: " + ", ".join(f"[bold]{n}[/bold] {t / total:.0%}" for n, t in times.items()))
+        if any(n.startswith("Speaker ") for n in times):
+            console.print('Name them with: [bold]a2t rename "Speaker 1=Maria" "Speaker 2=Juan"[/bold]')
 
 
-def _run_refine(session, ollama_model, host, context, glossary, think=True) -> None:
+def _run_refine(session, ollama_model, host, context, glossary, think=False) -> None:
     terms = pipeline.read_glossary(glossary)
     with Progress(TextColumn("Cleaning with " + ollama_model), BarColumn(), TextColumn("{task.completed}/{task.total}"),
                   TimeElapsedColumn(), console=console) as progress:
@@ -210,11 +225,12 @@ def _session(target: str | None, out_dir: Path | None) -> Session:
 def transcribe(
     target: str = Target, model: str = WhisperModel, language: str = Language, glossary: Path = Glossary,
     context: str = Context, me: str = typer.Option("Me", help="Speaker label for the microphone track."),
-    remote: str = typer.Option("Remote", help="Speaker label for the system-audio track."),
+    speaker_label: str = SpeakerLabel, diarize: bool = Diarize, speakers: int = Speakers,
     device: str = Device, out_dir: Path = OutDir,
 ):
-    """Transcribe a recording with Whisper (raw transcript)."""
-    _run_transcribe(_session(target, out_dir), model, language, glossary, context, me, remote, device)
+    """Transcribe a recording with Whisper and identify who said what (raw transcript)."""
+    _run_transcribe(_session(target, out_dir), model, language, glossary, context, me, speaker_label, device,
+                    diarize, speakers)
 
 
 @app.command("refine")
@@ -235,7 +251,7 @@ def process(
     target: str = Target, model: str = WhisperModel, language: str = Language, glossary: Path = Glossary,
     context: str = Context, ollama_model: str = OllamaModel, ollama_host: str = OllamaHost,
     me: str = typer.Option("Me", help="Speaker label for the microphone track."),
-    remote: str = typer.Option("Remote", help="Speaker label for the system-audio track."),
+    speaker_label: str = SpeakerLabel, diarize: bool = Diarize, speakers: int = Speakers,
     skip_refine: bool = typer.Option(False, "--skip-refine", help="Only run Whisper, skip the Ollama cleanup."),
     think: bool = Think, device: str = Device, out_dir: Path = OutDir,
 ):
@@ -246,9 +262,31 @@ def process(
             refine.check_ollama(ollama_model, ollama_host)
         except refine.RefineError as exc:
             raise _fail(f"{exc}\n(or pass --skip-refine)")
-    _run_transcribe(session, model, language, glossary, context, me, remote, device)
+    _run_transcribe(session, model, language, glossary, context, me, speaker_label, device, diarize, speakers)
     if not skip_refine:
         _run_refine(session, ollama_model, ollama_host, context, glossary, think)
+
+
+# ---- rename speakers --------------------------------------------------------------------------
+@app.command()
+def rename(
+    names: list[str] = typer.Argument(..., help='Pairs like "Speaker 1=Maria" "Speaker 2=Juan".'),
+    session: str = typer.Option(None, "--session", help="Session folder (default: latest)."),
+    out_dir: Path = OutDir,
+):
+    """Give detected speakers real names in an existing transcript (no re-processing needed)."""
+    mapping = {}
+    for item in names:
+        old, sep, new = item.partition("=")
+        if not sep or not old.strip() or not new.strip():
+            raise _fail(f'"{item}" is not of the form "Speaker 1=Maria".')
+        mapping[old.strip()] = new.strip()
+    target = _session(session, out_dir)
+    try:
+        files = pipeline.rename_speakers(target, mapping)
+    except FileNotFoundError as exc:
+        raise _fail(str(exc))
+    console.print(f"[green]Renamed[/green] {', '.join(f'{a} → {b}' for a, b in mapping.items())} in {', '.join(files)}")
 
 
 # ---- doctor -----------------------------------------------------------------------------------

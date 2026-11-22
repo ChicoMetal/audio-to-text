@@ -25,7 +25,7 @@ Then, once:
 1. **Screen & System Audio Recording permission.** macOS gates system-audio capture behind this permission. Run `a2t doctor --capture`; if it fails, enable your terminal app in *System Settings → Privacy & Security → Screen & System Audio Recording*, then **fully quit and reopen the terminal**. (Only audio is recorded, never the screen.)
 2. **Microphone permission**, only if you use `--mic`: macOS asks the first time.
 3. **Ollama model** for the cleanup step. The default is `qwen3.6:35b-a3b` (`ollama pull qwen3.6:35b-a3b`, ~23 GB). Any other model works via `--ollama-model` / `A2T_OLLAMA_MODEL`; a smaller one such as `qwen2.5:7b` is fine on less RAM.
-   - Reasoning models "think" before answering. That is on by default because it gives clearly better punctuation and term fixes (10 lines: ~20 s vs ~2.6 s). Use `--no-think` for a fast, lighter pass.
+   - Reasoning models can "think" before answering (`--think`). It is **off by default**: measured on real Whisper output it was ~20x slower (a 55 s clip: 46 s vs 2 s, so roughly an hour for a one-hour meeting) and it paraphrased what people said, while the fast mode fixed the real recognition errors and left the rest alone.
    - Models/runners without JSON-schema support (e.g. Ollama's MLX runner) are handled automatically.
 4. The Whisper model (`large-v3-turbo`, ~1.6 GB) downloads automatically on first transcription.
 
@@ -39,13 +39,13 @@ a2t record --mic                 # system audio + your microphone, as separate t
 a2t record --mic -n weekly-sync  # name the session
                                  # Ctrl+C to stop
 
-a2t process                      # transcribe + clean up the latest recording
+a2t process                      # transcribe + identify speakers + clean up the latest recording
 a2t process recordings/2026-11-21_100000_weekly-sync \
     --context "Weekly sync of the loyalty platform team" \
     --glossary terms.txt         # names/acronyms, one per line
 ```
 
-Individual steps: `a2t transcribe`, `a2t refine`. Other commands: `a2t list`, `a2t devices`, `a2t doctor`.
+Individual steps: `a2t transcribe`, `a2t refine`. Other commands: `a2t rename`, `a2t list`, `a2t devices`, `a2t doctor`.
 You can also process any existing audio/video file: `a2t process ~/Downloads/call.m4a`.
 
 Language is auto-detected; force it with `--language es` (recommended for mixed-language meetings when the first minutes are quiet).
@@ -59,7 +59,23 @@ Language is auto-detected; force it with `--language es` (recommended for mixed-
 | `transcript.md` | **Final readable transcript**: `**[00:12:03] Me:** ...` |
 | `transcript.json` | Same, structured: per segment `start`, `end`, `speaker`, `text`, `raw_text`, `status` — best input for later AI summaries |
 
-With `--mic`, the mic track is labelled **Me** and system audio **Remote** (`--me Carlos --remote Team` to rename). This gives you speaker attribution without diarization models.
+### Speakers
+
+Transcripts keep who said what, and a segment is split exactly where the speaker changes:
+
+```
+**[00:00:00] Speaker 1:** Good morning everyone. Let's start with the migration.
+**[00:00:06] Me:** Thanks. The staging cluster is ready.
+**[00:00:12] Speaker 2:** Great, any blockers before Tuesday?
+```
+
+- **You** are always **Me** when you record with `--mic` (separate track, so this is exact). `--me Carlos` renames it.
+- **Everyone else** is told apart with local speaker diarization (pyannote segmentation + NVIDIA TitaNet embeddings via sherpa-onnx; ~47 MB, downloaded on first use, no account or token). They appear as `Speaker 1`, `Speaker 2`... in order of first appearance. Recordings without a mic track (system-only, or an imported file) are diarized the same way.
+- **Give them names** afterwards, with no reprocessing: `a2t rename "Speaker 1=Maria" "Speaker 2=Juan"`.
+- **If it merges or over-splits people, tell it how many there are**: `a2t process --speakers 3` (people other than you). This is far more reliable than auto-detection.
+- `--no-diarize` turns it off (then it's just "Me" / "Remote" when a mic track exists).
+
+How reliable is it? The embedding model and clustering threshold were chosen by testing on real multi-speaker recordings with known speaker counts (4, 2, 2, 2 speakers): the chosen settings got all four right, and held across a range of thresholds rather than a single lucky value. That is a small test set, so treat auto-detection as good-not-perfect, especially with very similar voices, heavy crosstalk or poor audio. Overlapping speech is assigned to one speaker. The embedding model is English-trained but handled the Chinese test recording; it is untested on Spanish meetings.
 
 ## How the transcript stays reliable
 
@@ -82,8 +98,9 @@ With `--mic`, the mic track is labelled **Me** and system audio **Remote** (`--m
 ```
 src/audio_to_text/
   swift/sys_audio_recorder.swift   ScreenCaptureKit helper (compiled automatically to ~/.cache/audio-to-text)
-  recorder.py    system + microphone recorders      pipeline.py   transcribe / refine a session
+  recorder.py    system + microphone recorders      pipeline.py   transcribe / diarize / refine a session
   transcribe.py  faster-whisper wrapper             refine.py     Ollama cleanup + faithfulness checks
-  transcript.py  data model, merge, rendering       cli.py        `a2t` commands
+  diarize.py     who-spoke-when + word assignment   transcript.py  data model, merge, rendering
+  cli.py         `a2t` commands
 tests/           pytest suite (`pytest -q`)
 ```

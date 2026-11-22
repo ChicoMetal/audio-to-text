@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Callable
 
+from . import diarize as diarize_mod
 from . import refine as refine_mod
 from .session import Session
 from .transcribe import Transcriber, build_prompt
@@ -36,9 +37,11 @@ def transcribe_session(
     glossary: list[str] | None = None,
     prompt: str | None = None,
     me: str = "Me",
-    remote: str = "Remote",
+    speaker_label: str = "Speaker",
     on_progress: Progress | None = None,
     device: str = "cpu",
+    diarize: bool = True,
+    num_speakers: int | None = None,
 ) -> tuple[list[Segment], dict]:
     names = [t for t in TRACK_ORDER if t in session.tracks]
     active = [t for t in names if session.tracks[t].get("peak", 1.0) >= SILENT]
@@ -46,24 +49,43 @@ def transcribe_session(
     if not active:
         raise RuntimeError("Every recorded track is silent — nothing to transcribe.")
 
-    labels = {"mic": me, "system": remote} if len(active) > 1 else {}
+    # The mic track is "you" whenever there is also a system track; every other track is diarized.
+    mic_is_me = "mic" in active and "system" in active
+    fallback_labels = {"mic": me, "system": "Remote"} if len(active) > 1 else {}
     transcriber = Transcriber(model, device)
     whisper_prompt = build_prompt(glossary or [], prompt)
 
     segments: list[Segment] = []
     info: dict = {}
+    diarization_error = None
     for track in active:
         def progress(pos: float, total: float, _t: str = track) -> None:
             if on_progress:
-                on_progress(_t, pos, total)
+                on_progress(f"Transcribing {_t}", pos, total)
 
         track_segments, track_info = transcriber.transcribe(
             session.track_path(track), language=language, prompt=whisper_prompt, on_progress=progress)
+
+        labelled = False
+        if diarize and not (track == "mic" and mic_is_me):
+            try:
+                def dprogress(done: float, total: float, _t: str = track) -> None:
+                    if on_progress:
+                        on_progress(f"Identifying speakers ({_t})", done, total)
+
+                turns = diarize_mod.diarize(session.track_path(track), num_speakers, dprogress)
+                track_segments = diarize_mod.assign_speakers(track_segments, turns, prefix=speaker_label)
+                labelled = True
+            except Exception as exc:  # e.g. models cannot be downloaded offline: keep the transcript anyway
+                diarization_error = f"{type(exc).__name__}: {exc}"
+        if not labelled:
+            for seg in track_segments:
+                seg.speaker = me if track == "mic" and mic_is_me else fallback_labels.get(track)
+
         offset = session.tracks[track].get("offset", 0.0)
         for seg in track_segments:
             seg.start += offset
             seg.end += offset
-            seg.speaker = labels.get(track)
         segments += track_segments
         info.setdefault("language", track_info["language"])
         info["duration"] = max(info.get("duration", 0), track_info["duration"] + offset)
@@ -82,11 +104,48 @@ def transcribe_session(
         "skipped_silent_tracks": skipped,
         "whisper_model": model,
         "echo_segments_dropped": echo_dropped,
+        "speakers": _speaker_names(segments),
+        "diarization_error": diarization_error,
         **info,
     }
     save_json(session.raw_json, segments, meta)
     session.raw_md.write_text(render_markdown(segments, meta["title"], _info_lines(meta)))
     return segments, meta
+
+
+def _speaker_names(segments: list[Segment]) -> list[str]:
+    seen: dict[str, None] = {}
+    for seg in sorted(segments, key=lambda s: s.start):
+        if seg.speaker:
+            seen.setdefault(seg.speaker)
+    return list(seen)
+
+
+def talk_time(segments: list[Segment]) -> dict[str, float]:
+    """Seconds spoken per speaker, most talkative first."""
+    totals: dict[str, float] = {}
+    for seg in segments:
+        if seg.speaker:
+            totals[seg.speaker] = totals.get(seg.speaker, 0.0) + (seg.end - seg.start)
+    return dict(sorted(totals.items(), key=lambda kv: -kv[1]))
+
+
+def rename_speakers(session: Session, mapping: dict[str, str]) -> list[str]:
+    """Rename speakers in the raw and cleaned transcripts (and re-render the Markdown). Returns files updated."""
+    updated = []
+    for json_path, md_path in [(session.raw_json, session.raw_md), (session.final_json, session.final_md)]:
+        if not json_path.exists():
+            continue
+        segments, meta = load_json(json_path)
+        for seg in segments:
+            seg.speaker = mapping.get(seg.speaker, seg.speaker)
+        meta["speakers"] = _speaker_names(segments)
+        save_json(json_path, segments, meta)
+        md_path.write_text(render_markdown(segments, meta["title"], _info_lines(meta)))
+        updated.append(md_path.name)
+    if not updated:
+        raise FileNotFoundError(f"No transcript in {session.dir}. Run `a2t transcribe` first.")
+    return updated
 
 
 def refine_session(
@@ -96,7 +155,7 @@ def refine_session(
     context: str = "",
     glossary: list[str] | None = None,
     on_progress: Callable[[int, int], None] | None = None,
-    think: bool | None = True,
+    think: bool | None = False,
 ) -> tuple[list[Segment], dict]:
     if not session.raw_json.exists():
         raise FileNotFoundError(f"No raw transcript in {session.dir}. Run `a2t transcribe` first.")
@@ -123,6 +182,8 @@ def _info_lines(meta: dict) -> list[str]:
     if meta.get("language"):
         lines.append(f"Language: {meta['language']}")
     lines.append(f"Tracks: {', '.join(meta.get('tracks', []))}")
+    if meta.get("speakers"):
+        lines.append(f"Speakers: {', '.join(meta['speakers'])}")
     lines.append(f"Transcribed with Whisper `{meta.get('whisper_model')}`")
     if meta.get("ollama_model"):
         lines.append(

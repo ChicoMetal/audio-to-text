@@ -67,12 +67,12 @@ ChatFn = Callable[[list[dict]], str]
 
 # ---- Ollama plumbing --------------------------------------------------------------------------
 def make_chat(model: str, host: str | None = DEFAULT_OLLAMA_HOST, num_ctx: int = 8192,
-              think: bool | None = True) -> ChatFn:
+              think: bool | None = False) -> ChatFn:
     """Chat function for Ollama.
 
     Uses schema-constrained JSON output when the model/runner supports it and degrades gracefully
-    otherwise (some runners answer HTTP 501). `think`: True = let reasoning models think
-    first (slower, clearly better edits), False = no reasoning (fast), None = the model's default.
+    otherwise (some runners answer HTTP 501). `think`: False = no reasoning (default: ~20x faster and
+    sticks closer to what was said), True = let reasoning models think first (measured: it paraphrases), None = the model's default.
     """
     import ollama
 
