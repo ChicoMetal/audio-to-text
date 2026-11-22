@@ -14,12 +14,18 @@ MAX_PROMPT_CHARS = 600  # Whisper only uses ~224 tokens of prompt
 def build_prompt(glossary: list[str], prompt: str | None) -> str | None:
     """Biases Whisper towards names/acronyms spelled the way you want them."""
     parts = []
-    if prompt:
-        parts.append(prompt.strip())
+    if prompt and prompt.strip():
+        # End with sentence punctuation: Whisper imitates the prompt's style, and an unpunctuated prompt
+        # ("Weekly sync") measurably makes it write run-on sentences full of commas.
+        context = prompt.strip()
+        parts.append(context if context[-1] in ".!?…。" else context + ".")
     if glossary:
         parts.append("Glossary: " + ", ".join(glossary) + ".")
     text = " ".join(parts)
-    return text[:MAX_PROMPT_CHARS] or None
+    if len(text) > MAX_PROMPT_CHARS:  # cut between terms, not in the middle of one
+        head = text[:MAX_PROMPT_CHARS]
+        text = (head.rsplit(",", 1)[0] + ".") if "," in head else head
+    return text or None
 
 
 class Transcriber:

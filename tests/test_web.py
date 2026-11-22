@@ -20,7 +20,7 @@ def env(tmp_path, monkeypatch):
     (tmp_path / "home").mkdir()
     root = tmp_path / "rec"
     root.mkdir()
-    app = server.create_app(root, extra_hosts=("testserver",))
+    app = server.create_app(root, extra_hosts=("testserver",), dictionary_path=tmp_path / "cfg" / "dictionary.txt")
     with TestClient(app) as client:
         yield client, root, tmp_path
 
@@ -100,7 +100,7 @@ def test_job_runs_reports_progress_and_can_be_cancelled(env, monkeypatch):
     client, root, _ = env
     s = make_session(root, transcript=False)
 
-    def slow_transcribe(session, model, language, glossary, prompt, me, label, progress, device, diarize, speakers):
+    def slow_transcribe(session, model, language, glossary, prompt, me, label, progress, device, diarize, speakers, dictionary):
         for i in range(100):
             progress("Transcribing system", i, 100)
             time.sleep(0.02)
@@ -186,3 +186,56 @@ def test_failed_starts_leave_no_empty_session_behind(env):
     assert client.post("/api/recording/start", headers=H, json={"system": False, "mic": True, "mic_device": 999}).status_code == 400
     assert list(root.iterdir()) == []
     assert client.get("/api/status").json()["recording"] == {"active": False}
+
+
+# ---- personal dictionary ------------------------------------------------------------------------
+def test_dictionary_roundtrip_and_validation(env):
+    client, root, tmp = env
+    assert client.get("/api/dictionary").json()["text"] == ""
+    bad = client.put("/api/dictionary", headers=H, json={"text": "calc: KalC\nbroken:\n: nothing"})
+    assert bad.status_code == 422 and [i["line"] for i in bad.json()["detail"]["issues"]] == [2, 3]
+    assert not (tmp / "cfg" / "dictionary.txt").exists()                      # nothing half-saved
+    ok = client.put("/api/dictionary", headers=H, json={"text": "# mine\ncalc: KalC\nKobie"})
+    assert ok.status_code == 200 and ok.json()["entries"] == 1 and ok.json()["terms"] == 1
+    assert (tmp / "cfg" / "dictionary.txt").read_text().startswith("# mine")   # comments preserved
+    assert client.put("/api/dictionary", json={"text": ""}).status_code == 403  # needs the client header
+
+
+def test_dictionary_add_updates_in_place_and_keeps_comments(env):
+    client, _, _ = env
+    client.put("/api/dictionary", headers=H, json={"text": "# mine\ncalc: KalC\n"})
+    r = client.post("/api/dictionary/add", headers=H, json={"heard": ["new thing, newthing"], "correct": "NewThing"})
+    assert r.status_code == 200 and "new thing, newthing: NewThing" in r.json()["text"]
+    r = client.post("/api/dictionary/add", headers=H, json={"heard": ["calc"], "correct": "Kalc"})
+    assert r.json()["text"].count("calc:") == 1 and "calc: Kalc" in r.json()["text"] and "# mine" in r.json()["text"]
+    assert client.post("/api/dictionary/add", headers=H, json={"heard": [" , "], "correct": "x"}).status_code == 400
+
+
+def test_dictionary_test_uses_unsaved_text_or_saved_file(env):
+    client, _, _ = env
+    client.put("/api/dictionary", headers=H, json={"text": "calc: KalC"})
+    saved = client.post("/api/dictionary/test", headers=H, json={"text": "the calc"}).json()
+    assert saved["text"] == "the KalC" and saved["hits"] == [{"heard": "calc", "correct": "KalC", "count": 1}]
+    draft = client.post("/api/dictionary/test", headers=H, json={"text": "the calc", "dictionary": "the: THE"}).json()
+    assert draft["text"] == "THE calc"                                           # the editor's unsaved contents
+    live = client.post("/api/dictionary/test", headers=H, json={"text": "", "dictionary": "a: b\nbad:"}).json()
+    assert live["entries"] == 1 and [(i["line"], i["error"]) for i in live["issues"]] == [(1, False), (2, True)]
+
+
+def test_dictionary_apply_to_one_or_all_sessions(env):
+    client, root, _ = env
+    a, b = make_session(root, "a"), make_session(root, "b")
+    for s in (a, b):
+        save_json(s.raw_json, [Segment(0, 1, "the calc works", "Me")], {"title": "T", "tracks": ["system"], "speakers": ["Me"]})
+        s.raw_md.write_text("x")
+    client.put("/api/dictionary", headers=H, json={"text": "calc: KalC"})
+
+    one = client.post("/api/dictionary/apply", headers=H, json={"session_id": a.dir.name}).json()
+    assert one["sessions_changed"] == 1 and one["replacements"] == 1
+    assert client.get(f"/api/sessions/{a.dir.name}/transcript").json()["segments"][0]["text"] == "the KalC works"
+    assert client.get(f"/api/sessions/{b.dir.name}/transcript").json()["segments"][0]["text"] == "the calc works"  # untouched
+    assert client.get(f"/api/sessions/{a.dir.name}").json()["dictionary_replacements"] == 1
+
+    everything = client.post("/api/dictionary/apply", headers=H, json={}).json()
+    assert everything["sessions_changed"] == 1 and everything["details"][0]["session_id"] == b.dir.name  # a is already fixed
+    assert client.post("/api/dictionary/apply", headers=H, json={"session_id": "nope"}).status_code == 404

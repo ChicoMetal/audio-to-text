@@ -12,11 +12,13 @@ async function api(path, { method = 'GET', body, form } = {}) {
   const res = await fetch('/api' + path, opts);
   if (!res.ok) {
     let msg = res.statusText;
+    let issues;
     try {
       const j = await res.json();
-      msg = typeof j.detail === 'string' ? j.detail : (j.detail?.[0]?.msg ?? JSON.stringify(j.detail));
+      issues = j.detail?.issues;
+      msg = typeof j.detail === 'string' ? j.detail : (j.detail?.message ?? j.detail?.[0]?.msg ?? JSON.stringify(j.detail));
     } catch { /* not JSON */ }
-    throw new Error(msg);
+    throw Object.assign(new Error(msg), { issues });
   }
   return res.json();
 }
@@ -90,13 +92,28 @@ function app() {
     lastJobState: null,
     theme: 'system', // 'system' | 'light' | 'dark'
 
+    // personal dictionary
+    dict: { path: '', text: '', entries: 0, terms: 0, issues: [] },
+    dictOpen: false,
+    dictDraft: '',
+    dictSaving: false,
+    dictIssues: [],
+    dictTry: '',
+    dictTryOut: { text: '', hits: [] },
+    dictTimer: null,
+    sel: null, // { text, x, y } while words are selected in the transcript
+    addDlg: { open: false, heard: '', correct: '', here: true, all: false, busy: false, error: '' },
+
     // ---- lifecycle --------------------------------------------------------------------------
     async init() {
       try { this.theme = localStorage.getItem('a2t.theme') || 'system'; } catch { /* ignore */ }
       matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => this.applyTheme());
       window.addEventListener('hashchange', () => this.route());
-      await Promise.all([this.loadHealth(), this.loadSessions()]);
+      await Promise.all([this.loadHealth(), this.loadSessions(), this.loadDictionary()]);
       this.route();
+      for (const key of ['dictDraft', 'dictTry']) this.$watch(key, () => this.scheduleDictTest());
+      document.addEventListener('selectionchange', () => { if (!getSelection()?.toString().trim()) this.sel = null; });
+      window.addEventListener('scroll', () => { this.sel = null; }, true);
       this.poll();
       this.$watch('rec', () => savePref('a2t.rec', { system: this.rec.system, mic: this.rec.mic, device: this.rec.device, name: '', auto: this.rec.auto }), { deep: true });
       this.$watch('proc', () => savePref('a2t.proc', this.proc), { deep: true });
@@ -428,6 +445,102 @@ function app() {
         await this.loadSessions();
         location.hash = '#/';
       } catch (e) { this.confirmDelete = false; this.toast(e.message, 'error'); }
+    },
+
+    // ---- personal dictionary ----------------------------------------------------------------
+    async loadDictionary() {
+      try { this.dict = await api('/dictionary'); } catch { /* shown when the dialog opens */ }
+    },
+    async openDictionary() {
+      await this.loadDictionary();
+      this.dictDraft = this.dict.text;
+      this.dictIssues = [];
+      this.dictOpen = true;
+      this.runDictTest();
+    },
+    get dictDirty() { return this.dictDraft !== this.dict.text; },
+    closeDictionary() {
+      if (this.dictDirty && !confirm('Discard your unsaved dictionary changes?')) return;
+      this.dictOpen = false;
+    },
+    scheduleDictTest() {
+      clearTimeout(this.dictTimer);
+      this.dictTimer = setTimeout(() => this.runDictTest(), 250);
+    },
+    async runDictTest() {
+      if (!this.dictOpen) return;
+      try {
+        const r = await api('/dictionary/test', { method: 'POST', body: { text: this.dictTry, dictionary: this.dictDraft } });
+        this.dictTryOut = r;
+        this.dictIssues = r.issues;
+      } catch { /* keep the previous result */ }
+    },
+    get dictHasErrors() { return this.dictIssues.some((i) => i.error); },
+    async saveDictionary(applyToAll = false) {
+      this.dictSaving = true;
+      try {
+        this.dict = await api('/dictionary', { method: 'PUT', body: { text: this.dictDraft } });
+        this.dictOpen = false;
+        this.toast(`Dictionary saved (${this.dict.entries} replacement${this.dict.entries === 1 ? '' : 's'}, ${this.dict.terms} remembered spelling${this.dict.terms === 1 ? '' : 's'})`, 'success');
+        if (applyToAll) await this.applyDictionary(null);
+      } catch (e) {
+        this.dictIssues = e.issues ?? [{ line: 0, message: e.message, error: true }];
+      } finally {
+        this.dictSaving = false;
+      }
+    },
+    async applyDictionary(sessionId) {
+      const r = await api('/dictionary/apply', { method: 'POST', body: { session_id: sessionId } });
+      await this.loadSessions();
+      if (this.sid) await this.loadSession();
+      if (sessionId && r.skipped.includes(sessionId)) {
+        this.toast('This recording is being processed right now. The dictionary will apply to the next run.', 'warn', 8000);
+      } else if (r.replacements) {
+        this.toast(`Fixed ${r.replacements} term${r.replacements === 1 ? '' : 's'} in ${r.sessions_changed} recording${r.sessions_changed === 1 ? '' : 's'}: ${r.hits.slice(0, 3).map((h) => `${h.heard} → ${h.correct}`).join(', ')}`, 'success', 7000);
+      } else {
+        this.toast('Nothing to change: those terms already read correctly.', 'info');
+      }
+      return r;
+    },
+    issueClass(i) { return i.error ? 'text-rose-700 dark:text-rose-300' : 'text-amber-700 dark:text-amber-300'; },
+
+    // select a word in the transcript → "Add to dictionary"
+    hasSelection() { return !!getSelection()?.toString().trim(); },
+    // A click on a sentence seeks the audio, but slightly delayed so a double-click (select a word) cancels it.
+    onSegClick(seg, event) {
+      clearTimeout(this.seekTimer);
+      if (event.detail > 1 || this.hasSelection()) return;
+      this.seekTimer = setTimeout(() => { if (!this.hasSelection()) this.seek(seg.start); }, 230);
+    },
+    onSelect(container) {
+      const s = getSelection();
+      const text = (s?.toString() ?? '').replace(/\s+/g, ' ').replace(/^[\s"'(\[]+|[\s.,;:!?"')\]]+$/g, '');
+      if (!s || !text || text.length > 60 || !container.contains(s.anchorNode)) { this.sel = null; return; }
+      const r = s.getRangeAt(0).getBoundingClientRect();
+      this.sel = { text, x: Math.min(Math.max(r.left + r.width / 2, 110), innerWidth - 110), y: r.bottom + 8 };
+    },
+    openAdd() {
+      this.addDlg = { open: true, heard: this.sel.text, correct: '', here: true, all: false, busy: false, error: '' };
+      this.sel = null;
+      getSelection()?.removeAllRanges();
+      this.$nextTick(() => this.$refs.addCorrect?.focus());
+    },
+    async submitAdd() {
+      const d = this.addDlg;
+      if (!d.heard.trim() || !d.correct.trim()) { d.error = 'Fill in both fields.'; return; }
+      d.busy = true; d.error = '';
+      try {
+        await api('/dictionary/add', { method: 'POST', body: { heard: [d.heard.trim()], correct: d.correct.trim() } });
+        await this.loadDictionary();
+        d.open = false;
+        if (d.all) await this.applyDictionary(null);
+        else if (d.here) await this.applyDictionary(this.sid);
+        else this.toast(`Added “${d.heard.trim()}” → “${d.correct.trim()}” to the dictionary`, 'success');
+      } catch (e) {
+        d.error = e.message;
+      } finally {
+        d.busy = false;
+      }
     },
 
     // ---- import -----------------------------------------------------------------------------

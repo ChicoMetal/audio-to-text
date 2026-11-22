@@ -25,6 +25,7 @@ from pydantic import BaseModel, Field, field_validator
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .. import audio, helper, pipeline, recorder
+from .. import dictionary as dictionary_mod
 from ..refine import DEFAULT_OLLAMA_MODEL, RefineError
 from ..session import META, Session, list_sessions
 from ..transcribe import DEFAULT_WHISPER_MODEL
@@ -81,6 +82,24 @@ class ProcessRequest(BaseModel):
     @classmethod
     def _glossary(cls, v: list[str]) -> list[str]:
         return [t.strip()[:80] for t in v if t.strip()]
+
+
+class DictionaryText(BaseModel):
+    text: str = Field(max_length=200_000)
+
+
+class DictionaryAdd(BaseModel):
+    heard: list[str] = Field(min_length=1, max_length=20)
+    correct: str = Field(min_length=1, max_length=dictionary_mod.MAX_TERM)
+
+
+class DictionaryTest(BaseModel):
+    text: str = Field(max_length=5_000)
+    dictionary: str | None = Field(None, max_length=200_000)  # unsaved editor contents; None → the saved file
+
+
+class DictionaryApply(BaseModel):
+    session_id: str | None = None  # None → every recording
 
 
 class RenameRequest(BaseModel):
@@ -164,6 +183,7 @@ def summarize(session: Session) -> dict[str, Any]:
         "whisper_model": t_meta.get("whisper_model"),
         "ollama_model": t_meta.get("ollama_model"),
         "segments_kept_raw": t_meta.get("segments_kept_raw"),
+        "dictionary_replacements": t_meta.get("dictionary_replacements", 0),
     }
 
 
@@ -179,9 +199,12 @@ def trash(path: Path) -> Path:
 
 
 # ---- app --------------------------------------------------------------------------------------
-def create_app(root: Path, extra_hosts: tuple[str, ...] = ()) -> FastAPI:
+def create_app(root: Path, extra_hosts: tuple[str, ...] = (), dictionary_path: Path | None = None) -> FastAPI:
     recording = RecordingManager(root)
-    jobs = JobManager()
+    jobs = JobManager(dictionary_path)
+
+    def dict_path() -> Path:
+        return dictionary_path or dictionary_mod.default_path()
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -344,6 +367,75 @@ def create_app(root: Path, extra_hosts: tuple[str, ...] = ()) -> FastAPI:
         session.meta["duration"] = round(seconds, 1)
         session.save_meta()
         return {"session_id": session.dir.name}
+
+    # -- personal dictionary
+    def dictionary_state(text: str) -> dict[str, Any]:
+        parsed = dictionary_mod.Dictionary.parse(text)
+        return {
+            "path": str(dict_path()), "text": text, "entries": len(parsed.entries), "terms": len(parsed.terms),
+            "issues": [{"line": i.line, "message": i.message, "error": i.error} for i in parsed.issues],
+        }
+
+    def dictionary_text() -> str:
+        try:
+            return dict_path().read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return ""
+
+    def hits_json(hits) -> list[dict]:
+        return [{"heard": h, "correct": c, "count": n} for (h, c), n in hits.most_common()]
+
+    @app.get("/api/dictionary")
+    def get_dictionary():
+        return dictionary_state(dictionary_text())
+
+    @app.put("/api/dictionary")
+    def put_dictionary(req: DictionaryText):
+        parsed = dictionary_mod.Dictionary.parse(req.text)
+        if parsed.errors:
+            raise HTTPException(422, {"message": "Fix the highlighted lines first.",
+                                      "issues": [{"line": i.line, "message": i.message, "error": True} for i in parsed.errors]})
+        dictionary_mod.save(req.text, dict_path())
+        return dictionary_state(dictionary_text())
+
+    @app.post("/api/dictionary/add")
+    def add_to_dictionary(req: DictionaryAdd):
+        heard = [h.strip() for part in req.heard for h in part.split(",") if h.strip()]
+        try:
+            text = dictionary_mod.add_entry(dictionary_text(), heard, req.correct)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+        if dictionary_mod.Dictionary.parse(text).errors:
+            raise HTTPException(400, "That entry can't be saved (a term is empty or too long).")
+        dictionary_mod.save(text, dict_path())
+        return dictionary_state(dictionary_text())
+
+    @app.post("/api/dictionary/test")
+    def test_dictionary(req: DictionaryTest):
+        parsed = dictionary_mod.Dictionary.parse(dictionary_text() if req.dictionary is None else req.dictionary)
+        text, hits = parsed.apply(req.text)
+        return {"text": text, "hits": hits_json(hits), "entries": len(parsed.entries), "terms": len(parsed.terms),
+                "issues": [{"line": i.line, "message": i.message, "error": i.error} for i in parsed.issues]}
+
+    @app.post("/api/dictionary/apply")
+    def apply_dictionary(req: DictionaryApply):
+        parsed = dictionary_mod.Dictionary.load(dict_path())
+        targets = [get_session(req.session_id)] if req.session_id else list_sessions(root)
+        busy = jobs.job.session.dir if jobs.job and jobs.job.state in ("queued", "running") else None
+        total: dict = {}
+        changed, skipped = [], []
+        for session in targets:
+            if session.dir == busy or (recording.session and recording.session.dir == session.dir):
+                skipped.append(session.dir.name)
+                continue
+            hits = pipeline.apply_dictionary_to_session(session, parsed)
+            if hits:
+                changed.append({"session_id": session.dir.name, "replacements": sum(hits.values())})
+                for key, n in hits.items():
+                    total[key] = total.get(key, 0) + n
+        from collections import Counter
+        return {"sessions_changed": len(changed), "replacements": sum(total.values()), "details": changed,
+                "hits": hits_json(Counter(total)), "skipped": skipped}
 
     # -- UI
     @app.get("/")

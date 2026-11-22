@@ -10,6 +10,25 @@ record ──► transcribe (Whisper, local) ──► refine (Ollama, local) �
 
 Everything runs locally. Nothing leaves your machine.
 
+## Requirements
+
+- **macOS 13 or newer** (system-audio capture uses ScreenCaptureKit). Developed and tested on Apple Silicon, macOS 27.
+- **Xcode command line tools** (`xcode-select --install`): a tiny Swift helper is compiled automatically on first use.
+- **Python 3.10+**.
+- **[Ollama](https://ollama.com)** running with a model pulled, for the clean-up step (optional: `--skip-refine` transcribes without it).
+- **Disk:** Whisper `large-v3-turbo` ~1.6 GB, speaker models ~47 MB, plus whatever Ollama model you choose. Recordings are ~115 MB per hour per track.
+
+## Quick start
+
+```bash
+cd audio-to-text
+source .venv/bin/activate        # gives you the `a2t` command (or call .venv/bin/a2t directly)
+a2t doctor --capture             # one-time check: permissions, helper, Ollama
+a2t web                          # record, process and read transcripts in the browser
+```
+
+Prefer the terminal? `a2t record --mic` → Ctrl+C → `a2t process`. Details below.
+
 ## Setup
 
 The virtualenv is already created in `.venv` with all dependencies. To recreate it:
@@ -31,6 +50,33 @@ Then, once:
 
 Check everything with `a2t doctor`.
 
+## Dictionary: teach it your project's words
+
+Speech recognition keeps mishearing project names ("calc" instead of "KalC"). Put them in your personal dictionary and every transcript is corrected automatically:
+
+```
+# ~/.config/audio-to-text/dictionary.txt   (find it with: a2t dictionary path)
+calc: KalC                  # whenever "calc" is heard, write "KalC"
+calc, kalk, cow sea: KalC   # several mishearings of one term
+Kobie                       # no colon: just remember this spelling
+```
+
+```bash
+a2t dictionary add calc KalC          # or edit the file by hand / use the web UI
+a2t dictionary add "calc, kalk" KalC
+a2t dictionary list
+a2t dictionary test "the Calc is slow"   # → the KalC is slow
+a2t dictionary apply --all               # fix recordings you already processed
+a2t dictionary remove kalk
+```
+
+- **Whole words, any capitalisation:** "calc" also catches "Calc" and "calc's" but never "calculate". The result is always written exactly as in the dictionary. Longer phrases win over shorter ones, and later lines override earlier ones.
+- **Deterministic and final:** replacements are plain text substitution, not AI. They run after Whisper and **again after the Ollama clean-up**, so the model can't undo them. They also fix the "Original" view and the Markdown/JSON files.
+- **Helps recognition too:** the correct spellings are given to Whisper as a prompt and to the language model as a glossary, which prevents some mistakes instead of just fixing them.
+- **Not retroactive by itself:** a new entry only affects new transcripts until you run `a2t dictionary apply` (or "Save & fix existing recordings" in the web UI). There's no undo button: to reverse an entry, add the opposite one (`KalC: calc`) and apply it. Use `a2t dictionary test` first for risky words, since a very common word (say `can`) will be replaced everywhere.
+- **In the web UI:** the **Dictionary** button opens an editor with a live "Try it" box and line-by-line validation. Better still: **select a word in any transcript** and click **Add to dictionary**, then choose whether to fix this recording or all of them.
+- The path can be changed with `A2T_DICTIONARY=/path/to/dictionary.txt` (for example to keep it in a git repo).
+
 ## Web interface
 
 Prefer clicking to typing? Start the browser UI:
@@ -41,8 +87,9 @@ a2t web              # opens http://127.0.0.1:8765
 
 - **Record** system audio and/or your microphone with live level meters, a timer and warnings if a source is silent. Recording runs in the background: closing the tab doesn't stop it, and a red "Recording" pill follows you around the app.
 - **Process** with a dialog for language, number of speakers, meeting context, names/terms, and models. Optional **auto-transcribe when you stop**. Progress is shown per stage (Whisper → speaker identification → Ollama clean-up), with a Cancel button. Processing keeps running if you close the tab.
-- **Read** the transcript with speakers in colour, **search** with next/previous, **filter by speaker**, and flip between **Cleaned** and **Original** (what Whisper heard) to check the AI's edits. Sentences the AI's edit was rejected for are underlined.
+- **Read** the transcript with speakers in colour, **search** with next/previous, **filter by speaker**, and flip between **Cleaned** and **Original** (the text before the AI clean-up, with your dictionary already applied) to check the AI's edits. Sentences the AI's edit was rejected for are underlined.
 - **Listen along**: click any sentence or timestamp to jump the audio there; the current sentence is highlighted and followed.
+- **Dictionary**: manage your project terms, or select a word in a transcript and add it to the dictionary on the spot (see above).
 - **Rename speakers** in place (rename onto an existing name to **merge** two speakers that were split).
 - **Copy** the transcript (paste it into your AI tool) or **download** `.md` / `.json`, cleaned or original.
 - **Import** an audio/video file by button or by dropping it on the page. **Delete** moves a recording to the Trash (recoverable).
@@ -51,6 +98,17 @@ a2t web              # opens http://127.0.0.1:8765
 Everything stays on your Mac. The server listens on `127.0.0.1` only (there is no option to expose it, since there is no login). It also rejects requests whose `Host` header isn't `localhost`/`127.0.0.1` and requires a custom header on every state-changing request, so a web page you happen to visit can't start recordings or read transcripts through your browser.
 
 Same `--out-dir` / `A2T_RECORDINGS_DIR` as the CLI: `a2t web --out-dir ~/Meetings`. Options: `--port`, `--no-open`.
+
+### Stopping and restarting
+
+`a2t web` runs in the terminal where you started it.
+
+- **Stop:** press **Ctrl+C** there. **Restart:** Ctrl+C, then run `a2t web` again.
+- Lost the terminal or started it in the background? `pkill -f "a2t web"` stops it; `lsof -i :8765` shows what is using the port. "Port 8765 is already in use" means an old copy is still running (or use `--port 8766`).
+- **Recording in progress?** Stop it from the UI first. A normal stop (Ctrl+C / `pkill`) also saves it properly, but a hard kill (`kill -9`) or closing the terminal window leaves the audio file without its bookkeeping: it shows up as an "Empty" recording and the file may not play.
+- **Processing in progress?** Stopping the server cancels that job (the recording is safe; just run it again).
+- Closing the **browser tab** stops nothing: recording and processing continue in the background.
+- After changing **Python** code, restart the server. After changing the **HTML/JS/CSS**, just refresh the page. Dictionary edits need neither.
 
 ### Developing the UI
 
@@ -81,14 +139,58 @@ You can also process any existing audio/video file: `a2t process ~/Downloads/cal
 
 Language is auto-detected; force it with `--language es` (recommended for mixed-language meetings when the first minutes are quiet).
 
+### Command reference
+
+`TARGET` is a session folder, an audio/video file, or `latest` (the default). Add `--help` to any command.
+
+| Command | What it does | Main options |
+|---|---|---|
+| `a2t web` | Browser interface | `--port`, `--no-open`, `--out-dir` |
+| `a2t record` | Record system audio and/or mic (Ctrl+C to stop) | `--mic/--no-mic`, `--system/--no-system`, `--mic-device`, `-n/--name`, `-d/--duration`, `--out-dir` |
+| `a2t process [TARGET]` | Transcribe + identify speakers + clean up | everything below, plus `--skip-refine` |
+| `a2t transcribe [TARGET]` | Whisper + speaker identification only | `-m/--model`, `-l/--language`, `-g/--glossary`, `-c/--context`, `--me`, `--speaker-label`, `--diarize/--no-diarize`, `-s/--speakers`, `--device cpu\|mps` |
+| `a2t refine [TARGET]` | Ollama clean-up of an existing transcript | `-o/--ollama-model`, `--ollama-host`, `-c/--context`, `-g/--glossary`, `--think/--no-think` |
+| `a2t rename "Speaker 1=Maria" ...` | Name detected speakers (or merge two) | `--session` |
+| `a2t dictionary add\|remove\|list\|test\|apply\|path` | Your personal term dictionary | `apply --all` |
+| `a2t list` | List recordings | |
+| `a2t devices` | List microphones | |
+| `a2t doctor` | Check the setup | `--capture` plays a sound and verifies capture |
+
+### Environment variables
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `A2T_RECORDINGS_DIR` | `./recordings` | Where sessions are stored (same as `--out-dir`) |
+| `A2T_WHISPER_MODEL` | `large-v3-turbo` | Whisper model |
+| `A2T_OLLAMA_MODEL` | `qwen3.6:35b-a3b` | Model for the clean-up |
+| `A2T_OLLAMA_HOST` / `OLLAMA_HOST` | `localhost:11434` | Ollama server |
+| `A2T_THINK` | off | Let reasoning models think (slower) |
+| `A2T_DEVICE` | `cpu` | `mps` for the experimental Apple-GPU backend |
+| `A2T_DICTIONARY` | `~/.config/audio-to-text/dictionary.txt` | Personal dictionary file |
+| `A2T_CACHE_DIR` | `~/.cache/audio-to-text` | Compiled audio helper and speaker models |
+
+### Where things are stored
+
+| What | Where |
+|---|---|
+| Recordings and transcripts | `./recordings/<date>_<name>/` (or `--out-dir`) |
+| Personal dictionary | `~/.config/audio-to-text/dictionary.txt` |
+| System-audio helper, speaker models | `~/.cache/audio-to-text/` |
+| Whisper models | `~/.cache/huggingface/hub/` |
+| Ollama models | managed by Ollama |
+| Web UI preferences (last options, theme) | your browser's local storage |
+
+Deleting a recording in the web UI moves its folder to the macOS Trash; the tool never deletes a finished recording outright. (The only thing it removes is the empty folder of a recording that failed to start.)
+
 ### Output (in `recordings/<date>_<name>/`)
 
 | File | What |
 |---|---|
 | `system.wav`, `mic.wav`, `mixed.wav` | The tracks (16 kHz mono) and a mix for playback |
-| `transcript.raw.md/.json` | Whisper output, exactly as recognised |
+| `transcript.raw.md/.json` | Whisper's output (your dictionary applied), before the AI clean-up |
 | `transcript.md` | **Final readable transcript**: `**[00:12:03] Me:** ...` |
 | `transcript.json` | Same, structured: per segment `start`, `end`, `speaker`, `text`, `raw_text`, `status` — best input for later AI summaries |
+| `meta.json`, `system.log` | Session bookkeeping (tracks, offsets, levels, duration) and the audio helper's log |
 
 ### Speakers
 
@@ -121,6 +223,11 @@ How reliable is it? The embedding model and clustering threshold were chosen by 
 - **System track silent?** Run `a2t doctor --capture`. Usually it is the permission above, or the output device is muted. Bluetooth headsets that switch to call mode may change audio routing; test before an important meeting.
 - **Slow transcription?** Use a smaller model (`-m small`, `-m medium`) or try `--device mps` (CTranslate2's experimental Apple-GPU backend; works in tests but is not the default).
 - **Recording sessions are never deleted** by this tool. `recordings/` is git-ignored; move it with `--out-dir` or `A2T_RECORDINGS_DIR`.
+- **"Ollama isn't running" / model not installed:** open the Ollama app (or `ollama serve`) and `ollama pull <model>`; or use `--skip-refine` to transcribe without it. `a2t doctor` shows what's missing.
+- **First transcription is slow to start:** it is downloading the Whisper model (and ~47 MB of speaker models). Later runs reuse them.
+- **Permission prompts come back:** macOS periodically asks you to re-confirm Screen & System Audio Recording. Re-allow it and restart the terminal.
+- **A recording shows as "Empty":** the app was killed mid-recording (see *Stopping and restarting*). The `.wav` is still in its folder.
+- **Words keep being mis-transcribed:** add them to the [dictionary](#dictionary-teach-it-your-projects-words), and give the meeting a context.
 - Ollama on another host: `--ollama-host http://host:11434`.
 - Pinned `av<17`: faster-whisper 1.2 crashes with newer PyAV releases.
 
@@ -132,7 +239,11 @@ src/audio_to_text/
   recorder.py    system + microphone recorders      pipeline.py   transcribe / diarize / refine a session
   transcribe.py  faster-whisper wrapper             refine.py     Ollama cleanup + faithfulness checks
   diarize.py     who-spoke-when + word assignment   transcript.py  data model, merge, rendering
+  dictionary.py  personal term corrections
   recording.py   start/finish a recording (CLI + web)  web/   FastAPI server, Alpine.js + Tailwind UI
   cli.py         `a2t` commands
 tests/           pytest suite (`pytest -q`)
+scripts/         build-css.sh (rebuilds the web UI stylesheet)
 ```
+
+Run the tests with `.venv/bin/python -m pytest -q`. They cover the pipeline, dictionary, speaker assignment, the web API (including its security checks), jobs and recording lifecycle, with the audio hardware and Ollama faked, so they run anywhere.

@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from .. import pipeline, recorder, recording, refine
+from ..dictionary import Dictionary
 from ..session import Session
 
 
@@ -125,9 +126,10 @@ class Job:
 class JobManager:
     """Runs one transcription/cleanup job at a time in a background thread."""
 
-    def __init__(self):
+    def __init__(self, dictionary_path: Path | None = None):
         self._lock = threading.Lock()
         self.job: Job | None = None
+        self.dictionary_path = dictionary_path  # None → the default personal dictionary
 
     def start(self, session: Session, opts: dict[str, Any]) -> Job:
         with self._lock:
@@ -162,17 +164,18 @@ class JobManager:
             job.activities[label] = min(pos / total, 1.0) if total else 0.0
 
         job.state = "running"
+        dictionary = Dictionary.load(self.dictionary_path)  # read fresh: it may have changed since the app started
         # Whisper emits no progress until its first segment is decoded; say what is happening meanwhile.
         job.label = "Loading the speech model…" if o["transcribe"] else "Connecting to Ollama…"
         try:
             if o["transcribe"]:
                 pipeline.transcribe_session(
                     job.session, o["model"], o["language"], o["glossary"], o["context"] or None, o["me"],
-                    "Speaker", progress, o["device"], o["diarize"], o["speakers"])
+                    "Speaker", progress, o["device"], o["diarize"], o["speakers"], dictionary)
             if o["refine"]:
                 pipeline.refine_session(
                     job.session, o["ollama_model"], o.get("ollama_host"), o["context"], o["glossary"],
-                    lambda done, total: progress(f"Cleaning up with {o['ollama_model']}", done, total), o["think"])
+                    lambda done, total: progress(f"Cleaning up with {o['ollama_model']}", done, total), o["think"], dictionary)
             job.activities = {k: 1.0 for k in job.activities}
             job.state = "done"
         except Cancelled:

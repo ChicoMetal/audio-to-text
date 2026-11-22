@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from pathlib import Path
 from typing import Callable
 
 from . import diarize as diarize_mod
 from . import refine as refine_mod
 from .audio import SILENT
+from .dictionary import Dictionary
 from .session import Session
 from .transcribe import Transcriber, build_prompt
 from .transcript import Segment, drop_echo, format_ts, load_json, render_markdown, save_json
@@ -42,7 +44,10 @@ def transcribe_session(
     device: str = "cpu",
     diarize: bool = True,
     num_speakers: int | None = None,
+    dictionary: Dictionary | None = None,
 ) -> tuple[list[Segment], dict]:
+    dictionary = dictionary if dictionary is not None else Dictionary.load()
+    terms = list(dict.fromkeys([*dictionary.glossary(), *(glossary or [])]))  # dictionary terms first
     names = [t for t in TRACK_ORDER if t in session.tracks]
     active = [t for t in names if session.tracks[t].get("peak", 1.0) >= SILENT]
     skipped = [t for t in names if t not in active]
@@ -53,7 +58,8 @@ def transcribe_session(
     mic_is_me = "mic" in active and "system" in active
     fallback_labels = {"mic": me, "system": "Remote"} if len(active) > 1 else {}
     transcriber = Transcriber(model, device)
-    whisper_prompt = build_prompt(glossary or [], prompt)
+    whisper_prompt = build_prompt(terms, prompt)
+    dictionary_hits: Counter = Counter()
 
     segments: list[Segment] = []
     info: dict = {}
@@ -82,6 +88,8 @@ def transcribe_session(
             for seg in track_segments:
                 seg.speaker = me if track == "mic" and mic_is_me else fallback_labels.get(track)
 
+        dictionary_hits.update(dictionary.apply_segments(track_segments))  # "calc" → "KalC", etc.
+
         offset = session.tracks[track].get("offset", 0.0)
         for seg in track_segments:
             seg.start += offset
@@ -105,6 +113,7 @@ def transcribe_session(
         "whisper_model": model,
         "echo_segments_dropped": echo_dropped,
         "speakers": _speaker_names(segments),
+        "dictionary_replacements": sum(dictionary_hits.values()),
         "diarization_error": diarization_error,
         **info,
     }
@@ -156,21 +165,50 @@ def refine_session(
     glossary: list[str] | None = None,
     on_progress: Callable[[int, int], None] | None = None,
     think: bool | None = False,
+    dictionary: Dictionary | None = None,
 ) -> tuple[list[Segment], dict]:
     if not session.raw_json.exists():
         raise FileNotFoundError(f"No raw transcript in {session.dir}. Run `a2t transcribe` first.")
     refine_mod.check_ollama(ollama_model, host)
+    dictionary = dictionary if dictionary is not None else Dictionary.load()
+    terms = list(dict.fromkeys([*dictionary.glossary(), *(glossary or [])]))[:300]
 
     segments, meta = load_json(session.raw_json)
+    hits = dictionary.apply_segments(segments)  # the model should see the corrected terms (dictionary may be newer)
     chat = refine_mod.make_chat(ollama_model, host, think=think)
-    refined = refine_mod.refine_segments(segments, chat, context=context, glossary=glossary, on_progress=on_progress)
+    refined = refine_mod.refine_segments(segments, chat, context=context, glossary=terms, on_progress=on_progress)
+    hits.update(dictionary.apply_segments(refined))  # ...and the model must not be able to undo them
 
     meta = {**meta, "ollama_model": ollama_model, "context": context or None,
+            "dictionary_replacements": meta.get("dictionary_replacements", 0) + sum(hits.values()),
             "segments_refined": sum(s.status == "refined" for s in refined),
             "segments_kept_raw": sum(s.status == "fallback" for s in refined)}
     save_json(session.final_json, refined, meta)
     session.final_md.write_text(render_markdown(refined, meta["title"], _info_lines(meta)))
     return refined, meta
+
+
+def apply_dictionary_to_session(session: Session, dictionary: Dictionary | None = None) -> Counter:
+    """Re-apply the dictionary to an already-processed session (raw and cleaned transcripts).
+
+    Returns what changed in the transcript the user sees (cleaned if it exists, else raw).
+    """
+    dictionary = dictionary if dictionary is not None else Dictionary.load()
+    visible: Counter = Counter()
+    for json_path, md_path in [(session.raw_json, session.raw_md), (session.final_json, session.final_md)]:
+        if not json_path.exists():
+            continue
+        segments, meta = load_json(json_path)
+        before = [(s.text, s.raw_text) for s in segments]
+        hits = dictionary.apply_segments(segments)
+        # Save when the visible text OR the pre-clean-up text changed: the AI may already have fixed a term
+        # in `text` while the "Original" view (`raw_text`) still has the old spelling.
+        if before != [(s.text, s.raw_text) for s in segments]:
+            meta["dictionary_replacements"] = meta.get("dictionary_replacements", 0) + sum(hits.values())
+            save_json(json_path, segments, meta)
+            md_path.write_text(render_markdown(segments, meta["title"], _info_lines(meta)))
+        visible = hits  # cleaned comes last, so it wins
+    return visible
 
 
 def _info_lines(meta: dict) -> list[str]:
@@ -191,6 +229,8 @@ def _info_lines(meta: dict) -> list[str]:
             f"({meta['segments_refined']} segments edited/verified, "
             f"{meta['segments_kept_raw']} kept as raw Whisper text)"
         )
+    if meta.get("dictionary_replacements"):
+        lines.append(f"Dictionary: {meta['dictionary_replacements']} term replacements")
     if meta.get("context"):
         lines.append(f"Context: {meta['context']}")
     return lines

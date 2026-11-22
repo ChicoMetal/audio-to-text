@@ -44,6 +44,7 @@ transcript of a work meeting and must return a corrected version of each line.
 Do:
 - Fix words the speech recognizer got wrong, using the surrounding conversation, the meeting context and \
 the glossary (names, product names, acronyms, technical terms) to decide the right word.
+- Always spell glossary terms exactly as written there, including capitalisation.
 - Fix punctuation, capitalisation and obvious grammar slips caused by transcription.
 - Remove pure disfluencies: "um", "uh", "eh", "mm", and accidental stutters/repeated words.
 

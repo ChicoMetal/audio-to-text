@@ -16,6 +16,7 @@ from rich.progress import BarColumn, Progress, TextColumn, TimeElapsedColumn
 from rich.table import Table
 from rich.text import Text
 
+from . import dictionary as dictionary_mod
 from . import helper, pipeline, recorder, recording, refine
 from .session import Session, list_sessions, recordings_root, resolve_target
 from .transcribe import DEFAULT_WHISPER_MODEL
@@ -154,6 +155,8 @@ def _run_transcribe(session, model, language, glossary, context, me, speaker_lab
                       f"{meta['diarization_error']}")
     console.print(f"[green]Raw transcript:[/green] {session.raw_md}  ({len(segments)} segments, "
                   f"language {meta.get('language')})")
+    if meta.get("dictionary_replacements"):
+        console.print(f"Dictionary: {meta['dictionary_replacements']} term replacement(s) applied.")
     times = pipeline.talk_time(segments)
     if times:
         total = sum(times.values()) or 1
@@ -251,6 +254,102 @@ def rename(
     except FileNotFoundError as exc:
         raise _fail(str(exc))
     console.print(f"[green]Renamed[/green] {', '.join(f'{a} → {b}' for a, b in mapping.items())} in {', '.join(files)}")
+
+
+# ---- personal dictionary ----------------------------------------------------------------------
+dictionary_app = typer.Typer(no_args_is_help=True, help="Your personal dictionary: fix terms the transcript gets wrong (calc → KalC).")
+app.add_typer(dictionary_app, name="dictionary")
+
+
+def _dict_text() -> str:
+    try:
+        return dictionary_mod.default_path().read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return ""
+
+
+@dictionary_app.command("add")
+def dictionary_add(
+    heard: str = typer.Argument(..., help='What it mishears, e.g. "calc". Several variants: "calc, kalk".'),
+    correct: str = typer.Argument(..., help='How it should be written, e.g. "KalC".'),
+    apply_now: bool = typer.Option(False, "--apply", help="Also fix existing transcripts of the latest recording."),
+    out_dir: Path = OutDir,
+):
+    """Add `heard: correct` to the dictionary (updates the entry if it already exists)."""
+    try:
+        text = dictionary_mod.add_entry(_dict_text(), [h for h in heard.split(",")], correct)
+    except ValueError as exc:
+        raise _fail(str(exc))
+    if dictionary_mod.Dictionary.parse(text).errors:
+        raise _fail("That entry can't be saved (a term is empty or longer than 80 characters).")
+    path = dictionary_mod.save(text)
+    console.print(f"[green]Saved[/green] “{heard}” → “{correct}” in {path}")
+    if apply_now:
+        _dictionary_apply([_session(None, out_dir)])
+
+
+@dictionary_app.command("remove")
+def dictionary_remove(heard: str = typer.Argument(..., help="The misheard word to stop replacing.")):
+    """Remove a misheard word from the dictionary."""
+    text, changed = dictionary_mod.remove_entry(_dict_text(), heard)
+    if not changed:
+        raise _fail(f"“{heard}” is not in the dictionary.")
+    dictionary_mod.save(text)
+    console.print(f"[green]Removed[/green] “{heard}”. Transcripts already corrected are not changed back.")
+
+
+@dictionary_app.command("list")
+def dictionary_list():
+    """Show the dictionary."""
+    parsed = dictionary_mod.Dictionary.load()
+    console.print(f"[dim]{dictionary_mod.default_path()}[/dim]")
+    if not parsed:
+        console.print('Empty. Add something with: [bold]a2t dictionary add calc KalC[/bold]')
+        return
+    table = Table("when it hears", "write")
+    for e in parsed.entries:
+        table.add_row(", ".join(e.heard), e.correct)
+    for t in parsed.terms:
+        table.add_row("[dim](remembered spelling)[/dim]", t)
+    console.print(table)
+    for issue in parsed.issues:
+        console.print(f"[{'red' if issue.error else 'yellow'}]line {issue.line}:[/] {issue.message}")
+
+
+@dictionary_app.command("path")
+def dictionary_path_cmd():
+    """Print where the dictionary file lives (edit it with any text editor)."""
+    console.print(str(dictionary_mod.default_path()), soft_wrap=True)
+
+
+@dictionary_app.command("test")
+def dictionary_test(text: str = typer.Argument(..., help="A sentence to try the dictionary on.")):
+    """Show what the dictionary would do to a sentence."""
+    result, hits = dictionary_mod.Dictionary.load().apply(text)
+    console.print(result)
+    console.print(dictionary_mod.describe_hits(hits) if hits else "[dim]No changes.[/dim]")
+
+
+def _dictionary_apply(sessions: list) -> None:
+    parsed = dictionary_mod.Dictionary.load()
+    total = 0
+    for session in sessions:
+        hits = pipeline.apply_dictionary_to_session(session, parsed)
+        if hits:
+            total += sum(hits.values())
+            console.print(f"{session.dir.name}: {dictionary_mod.describe_hits(hits)}")
+    console.print(f"[green]Done.[/green] {total} replacement(s) in {len(sessions)} recording(s) checked.")
+
+
+@dictionary_app.command("apply")
+def dictionary_apply(
+    target: str = Target,
+    all_sessions: bool = typer.Option(False, "--all", help="Apply to every recording."),
+    out_dir: Path = OutDir,
+):
+    """Apply the dictionary to existing transcripts (no re-transcribing needed)."""
+    sessions = list_sessions(recordings_root(out_dir)) if all_sessions else [_session(target, out_dir)]
+    _dictionary_apply(sessions)
 
 
 # ---- web interface ----------------------------------------------------------------------------

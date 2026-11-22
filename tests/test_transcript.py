@@ -43,7 +43,8 @@ def test_glossary_and_prompt(tmp_path):
     f = tmp_path / "g.txt"
     f.write_text("# names\nKobie\n\nSKU\n")
     assert read_glossary(f) == ["Kobie", "SKU"]
-    assert build_prompt(["Kobie", "SKU"], "Loyalty sync") == "Loyalty sync Glossary: Kobie, SKU."
+    assert build_prompt(["Kobie", "SKU"], "Loyalty sync") == "Loyalty sync. Glossary: Kobie, SKU."
+    assert build_prompt([], "Already punctuated!") == "Already punctuated!"       # no double punctuation
     assert build_prompt([], None) is None
 
 
