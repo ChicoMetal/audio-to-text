@@ -17,6 +17,8 @@ from rich.table import Table
 from rich.text import Text
 
 from . import dictionary as dictionary_mod
+from . import elevenlabs as eleven_mod
+from . import settings as settings_mod
 from . import helper, pipeline, recorder, recording, refine
 from .session import Session, list_sessions, recordings_root, resolve_target
 from .transcribe import DEFAULT_WHISPER_MODEL
@@ -36,6 +38,9 @@ Diarize = typer.Option(True, "--diarize/--no-diarize", help="Tell speakers apart
 Speakers = typer.Option(None, "--speakers", "-s", min=1,
                         help="Number of speakers other than you, if known. Much more accurate than auto-detecting.")
 SpeakerLabel = typer.Option("Speaker", "--speaker-label", help='Name prefix for detected speakers ("Speaker 1"...).')
+Engine = typer.Option("whisper", "--engine",
+                      help="whisper (default): runs on this Mac. elevenlabs: UPLOADS the audio to the ElevenLabs API "
+                           "(billed to your account; needs ELEVENLABS_API_KEY in .env).")
 Language = typer.Option(None, "--language", "-l", help="Spoken language code (en, es...). Default: auto-detect.")
 Glossary = typer.Option(None, "--glossary", "-g", exists=True, dir_okay=False,
                         help="Text file, one term per line (names, acronyms, product names).")
@@ -131,7 +136,9 @@ def list_cmd(out_dir: Path = OutDir):
 
 # ---- transcribe / refine / process ------------------------------------------------------------
 def _run_transcribe(session, model, language, glossary, context, me, speaker_label, device="cpu",
-                    diarize=True, num_speakers=None) -> None:
+                    diarize=True, num_speakers=None, engine="whisper") -> None:
+    if engine not in pipeline.ENGINES:
+        raise _fail(f"Unknown engine '{engine}'. Use one of: {', '.join(pipeline.ENGINES)}.")
     terms = pipeline.read_glossary(glossary)
     with Progress(TextColumn("{task.description}"), BarColumn(), TimeElapsedColumn(), console=console) as progress:
         tasks: dict[str, int] = {}
@@ -141,10 +148,20 @@ def _run_transcribe(session, model, language, glossary, context, me, speaker_lab
                 tasks[label] = progress.add_task(label, total=total)
             progress.update(tasks[label], completed=pos, total=total)
 
-        console.print(f"Loading Whisper model [bold]{model}[/bold] (downloaded on first use)...")
-        segments, meta = pipeline.transcribe_session(
-            session, model, language, terms, context or None, me, speaker_label, on_progress, device,
-            diarize, num_speakers)
+        if engine == "elevenlabs":
+            cfg = eleven_mod.load_config()
+            console.print(f"[yellow]Uploading this recording's audio to ElevenLabs[/yellow] (model {cfg.model}); "
+                          "it is billed to your ElevenLabs account. Whisper is not used.")
+            for warning in cfg.warnings:
+                console.print(f"[yellow]Note:[/yellow] {warning}")
+        else:
+            console.print(f"Loading Whisper model [bold]{model}[/bold] (downloaded on first use)...")
+        try:
+            segments, meta = pipeline.transcribe_session(
+                session, model, language, terms, context or None, me, speaker_label, on_progress, device,
+                diarize, num_speakers, engine=engine)
+        except eleven_mod.ElevenLabsError as exc:
+            raise _fail(str(exc))
     for t in meta["skipped_silent_tracks"]:
         console.print(f"[yellow]Skipped silent track:[/yellow] {t}")
     if meta["echo_segments_dropped"]:
@@ -193,11 +210,11 @@ def transcribe(
     target: str = Target, model: str = WhisperModel, language: str = Language, glossary: Path = Glossary,
     context: str = Context, me: str = typer.Option("Me", help="Speaker label for the microphone track."),
     speaker_label: str = SpeakerLabel, diarize: bool = Diarize, speakers: int = Speakers,
-    device: str = Device, out_dir: Path = OutDir,
+    device: str = Device, engine: str = Engine, out_dir: Path = OutDir,
 ):
-    """Transcribe a recording with Whisper and identify who said what (raw transcript)."""
+    """Transcribe a recording and identify who said what (raw transcript)."""
     _run_transcribe(_session(target, out_dir), model, language, glossary, context, me, speaker_label, device,
-                    diarize, speakers)
+                    diarize, speakers, engine)
 
 
 @app.command("refine")
@@ -220,7 +237,7 @@ def process(
     me: str = typer.Option("Me", help="Speaker label for the microphone track."),
     speaker_label: str = SpeakerLabel, diarize: bool = Diarize, speakers: int = Speakers,
     skip_refine: bool = typer.Option(False, "--skip-refine", help="Only run Whisper, skip the Ollama cleanup."),
-    think: bool = Think, device: str = Device, out_dir: Path = OutDir,
+    think: bool = Think, device: str = Device, engine: str = Engine, out_dir: Path = OutDir,
 ):
     """Transcribe then clean up — the usual post-meeting command."""
     session = _session(target, out_dir)
@@ -229,7 +246,7 @@ def process(
             refine.check_ollama(ollama_model, ollama_host)
         except refine.RefineError as exc:
             raise _fail(f"{exc}\n(or pass --skip-refine)")
-    _run_transcribe(session, model, language, glossary, context, me, speaker_label, device, diarize, speakers)
+    _run_transcribe(session, model, language, glossary, context, me, speaker_label, device, diarize, speakers, engine)
     if not skip_refine:
         _run_refine(session, ollama_model, ollama_host, context, glossary, think)
 
@@ -407,6 +424,19 @@ def doctor(
         ok(f"Ollama is running and has '{ollama_model}'")
     except refine.RefineError as exc:
         bad(str(exc))
+
+    eleven = eleven_mod.load_config()
+    if eleven.configured:
+        ok(f"ElevenLabs is configured (model {eleven.model}, {len(eleven.voices)} voice(s)) — optional, used only with "
+           "`--engine elevenlabs` or the toggle in the web UI")
+    else:
+        console.print(f"[dim]–[/dim] ElevenLabs is not configured (optional). Add ELEVENLABS_API_KEY to "
+                      f"{eleven.env_file or eleven_mod.suggested_env_path()} to enable it.")
+    for warning in eleven.warnings:
+        console.print(f"[yellow]![/yellow] {warning}")
+    if eleven.configured:
+        on = settings_mod.load().elevenlabs_enabled
+        console.print(f"[dim]–[/dim] Web app ElevenLabs switch: [bold]{'ON — recordings processed in the web app are uploaded' if on else 'off'}[/bold]")
 
     if capture:
         console.print("Testing system audio capture (you should hear a short sound)...")

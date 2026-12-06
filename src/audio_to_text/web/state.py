@@ -166,12 +166,13 @@ class JobManager:
         job.state = "running"
         dictionary = Dictionary.load(self.dictionary_path)  # read fresh: it may have changed since the app started
         # Whisper emits no progress until its first segment is decoded; say what is happening meanwhile.
-        job.label = "Loading the speech model…" if o["transcribe"] else "Connecting to Ollama…"
+        job.label = ("Uploading to ElevenLabs…" if o["engine"] == "elevenlabs" else "Loading the speech model…") \
+            if o["transcribe"] else "Connecting to Ollama…"
         try:
             if o["transcribe"]:
                 pipeline.transcribe_session(
                     job.session, o["model"], o["language"], o["glossary"], o["context"] or None, o["me"],
-                    "Speaker", progress, o["device"], o["diarize"], o["speakers"], dictionary)
+                    "Speaker", progress, o["device"], o["diarize"], o["speakers"], dictionary, engine=o["engine"])
             if o["refine"]:
                 pipeline.refine_session(
                     job.session, o["ollama_model"], o.get("ollama_host"), o["context"], o["glossary"],

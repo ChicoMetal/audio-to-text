@@ -45,6 +45,7 @@ const LANGUAGES = [
 const DEFAULT_PROC = {
   transcribe: true, refine: true, language: '', speakers: '', context: '', glossary: '',
   model: '', ollama_model: '', think: false, device: 'cpu', me: 'Me',
+  useEleven: false, // per-run choice, seeded from the server-side master switch (never stored in the browser)
 };
 
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -63,6 +64,8 @@ function app() {
     health: null,
     status: { recording: { active: false }, job: null },
     offline: false,
+    stale: false, // this tab runs an older version of the UI than the server serves
+    pageBuild: document.querySelector('meta[name=a2t-build]')?.content ?? '',
     sessions: [],
     view: 'record', // 'record' | 'session'
     sid: null,
@@ -90,6 +93,9 @@ function app() {
     renaming: null,
     renameValue: '',
     lastJobState: null,
+    confirmEleven: false,
+    elevenSwitching: false,
+    startedJobs: new Set(), // ids of jobs started from this tab: their completion must never be missed
     theme: 'system', // 'system' | 'light' | 'dark'
 
     // personal dictionary
@@ -116,7 +122,7 @@ function app() {
       window.addEventListener('scroll', () => { this.sel = null; }, true);
       this.poll();
       this.$watch('rec', () => savePref('a2t.rec', { system: this.rec.system, mic: this.rec.mic, device: this.rec.device, name: '', auto: this.rec.auto }), { deep: true });
-      this.$watch('proc', () => savePref('a2t.proc', this.proc), { deep: true });
+      this.$watch('proc', () => savePref('a2t.proc', { ...this.proc, useEleven: false }), { deep: true });
       for (const key of ['q', 'tview', 'speakerFilter']) this.$watch(key, () => this.recomputeMatches());
     },
 
@@ -134,17 +140,29 @@ function app() {
     },
 
     onStatus() {
+      // The switch may have been flipped in another tab: refresh our view of it (at most every 3 s, whatever happens).
+      if (this.status.elevenlabs_active !== undefined && this.status.elevenlabs_active !== this.eleven.active
+          && !this.elevenSwitching && Date.now() - (this._eleSync || 0) > 3000) {
+        this._eleSync = Date.now();
+        this.loadHealth();
+      }
+      const serverBuild = this.status.build;
+      if (serverBuild && this.pageBuild && !this.pageBuild.startsWith('__') && serverBuild !== this.pageBuild) this.stale = true;
       const job = this.status.job;
       const state = job?.state ?? null;
       const key = job ? `${job.id}:${state}` : null;
       if (key !== this.lastJobState) {
         const was = this.lastJobState;
         this.lastJobState = key;
-        if (job && was && was.startsWith(job.id + ':') && ['done', 'error', 'cancelled'].includes(state)) {
+        const finished = job && ['done', 'error', 'cancelled'].includes(state);
+        // A fast job (a short clip, a quick API) can finish between two polls, so the page never sees it
+        // "running"; jobs started from this tab are therefore tracked by id.
+        if (finished && ((was && was.startsWith(job.id + ':')) || this.startedJobs.has(job.id))) {
+          this.startedJobs.delete(job.id);
           this.loadSessions();
           if (job.session_id === this.sid) { this.loadSession(); }
           if (state === 'done') this.toast('Processing finished', 'success');
-        } else if (job && ['done', 'error', 'cancelled'].includes(state) && !was) {
+        } else if (finished && !was) {
           this.dismissedJob = job.id; // finished before this tab opened: don't resurface it
         }
       }
@@ -167,6 +185,9 @@ function app() {
       } else {
         this.view = 'record';
         this.sid = null;
+        // Leaving a recording must also drop it: otherwise its (hidden) audio player keeps a stale source
+        // (it asked the server for /api/sessions/null/audio) and could keep playing.
+        this.session = null; this.transcript = null; this.turns = []; this.flat = []; this.activeSeg = -1;
         this.loadHealth();
       }
     },
@@ -268,11 +289,16 @@ function app() {
 
     async autoProcess(id) {
       const body = this.procBody();
+      // Automatic processing follows the master switch: ElevenLabs only when it has been turned on (off by default).
+      body.engine = this.eleven.active ? 'elevenlabs' : 'whisper';
       if (body.refine && !this.health?.ollama?.ok) {
         body.refine = false;
         this.toast('Ollama is not running, so the clean-up step was skipped. You can run it later.', 'warn', 9000);
       }
-      try { await api(`/sessions/${id}/process`, { method: 'POST', body }); } catch (e) { this.toast(e.message, 'error'); }
+      try {
+        const job = await api(`/sessions/${id}/process`, { method: 'POST', body });
+        this.startedJobs.add(job.id);
+      } catch (e) { this.toast(e.message, 'error'); }
     },
 
     meterPct(level) {
@@ -302,8 +328,8 @@ function app() {
     openProcess() {
       this.processError = '';
       this.loadHealth();
-      if (!this.hasRaw) { this.proc.transcribe = true; }
-      if (this.proc.refine && !this.proc.transcribe && !this.hasRaw) this.proc.transcribe = true;
+      this.proc.transcribe = true; // a per-run choice: remembering "clean-up only" used to hide options next time
+      this.proc.useEleven = this.eleven.active; // the master switch sets the default; this run may still opt out
       this.showProcess = true;
     },
 
@@ -314,7 +340,40 @@ function app() {
         speakers: p.speakers === '' || p.speakers === null ? null : Number(p.speakers),
         diarize: true, glossary: p.glossary.split('\n').map((s) => s.trim()).filter(Boolean),
         context: p.context.trim(), me: p.me.trim() || 'Me', ollama_model: p.ollama_model, think: p.think, device: p.device,
+        engine: p.useEleven && p.transcribe && this.eleven.active ? 'elevenlabs' : 'whisper',
       };
+    },
+
+    get eleven() { return this.health?.elevenlabs ?? { configured: false, enabled: false, active: false, voices: [], warnings: [], env_hint: '' }; },
+    // The master switch. Turning it ON asks first (it uploads audio); turning it OFF is immediate.
+    toggleEleven() {
+      if (!this.eleven.configured) {
+        this.toast(`ElevenLabs isn't set up. Add ELEVENLABS_API_KEY to ${this.eleven.env_hint}, then reload the page.`, 'info', 9000);
+      } else if (this.eleven.active) {
+        this.setEleven(false);
+      } else {
+        this.confirmEleven = true;
+      }
+    },
+    async setEleven(on) {
+      this.elevenSwitching = true;
+      try {
+        await api('/settings', { method: 'PUT', body: { elevenlabs_enabled: on } });
+        await this.loadHealth();
+        this.confirmEleven = false;
+        if (this.showProcess) this.proc.useEleven = on;
+        this.toast(on ? 'ElevenLabs is ON: recordings will be uploaded to ElevenLabs until you turn it off.' : 'ElevenLabs is OFF: everything stays on this Mac.', on ? 'warn' : 'success', 6000);
+      } catch (e) {
+        this.confirmEleven = false;
+        this.toast(e.message, 'error', 8000);
+      } finally {
+        this.elevenSwitching = false;
+      }
+    },
+    get elevenBlocked() { return this.proc.useEleven && this.proc.transcribe && !this.eleven.active; },
+    elevenSpeakerRows(s) {
+      return Object.entries(s?.elevenlabs_speakers ?? {}).flatMap(([track, ids]) =>
+        Object.entries(ids).map(([id, label]) => ({ track, id, label })));
     },
 
     get refineBlocked() { return this.proc.refine && !this.health?.ollama?.ok; },
@@ -323,7 +382,8 @@ function app() {
     async startProcess() {
       this.processError = ''; this.processing = true;
       try {
-        await api(`/sessions/${this.sid}/process`, { method: 'POST', body: this.procBody() });
+        const job = await api(`/sessions/${this.sid}/process`, { method: 'POST', body: this.procBody() });
+        this.startedJobs.add(job.id);
         this.dismissedJob = null;
         this.showProcess = false;
         this.status = await api('/status');

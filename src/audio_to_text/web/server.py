@@ -8,6 +8,7 @@ pages cannot send without a CORS preflight that we never grant.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import platform
 import re
@@ -19,19 +20,44 @@ from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .. import audio, helper, pipeline, recorder
 from .. import dictionary as dictionary_mod
+from .. import elevenlabs as eleven_mod
+from .. import settings as settings_mod
 from ..refine import DEFAULT_OLLAMA_MODEL, RefineError
 from ..session import META, Session, list_sessions
 from ..transcribe import DEFAULT_WHISPER_MODEL
 from .state import Conflict, JobManager, RecordingManager, list_mics
 
 STATIC = Path(__file__).parent / "static"
+
+
+def build_id() -> str:
+    """Identifies the version of the UI files. Changes whenever index.html, app.js or app.css change."""
+    digest = hashlib.sha1()
+    for name in ("index.html", "app.js", "app.css"):
+        stat = (STATIC / name).stat()
+        digest.update(f"{name}:{stat.st_mtime_ns}:{stat.st_size}".encode())
+    return digest.hexdigest()[:10]
+
+
+class RevalidatedStatic(StaticFiles):
+    """Static files that browsers must revalidate on every load (a cheap 304 via the ETag when unchanged).
+
+    Without this a browser may reuse an old app.js/app.css for days after an upgrade (heuristic caching), so
+    new features silently fail to appear.
+    """
+
+    async def get_response(self, path, scope):
+        response = await super().get_response(path, scope)
+        response.headers["Cache-Control"] = "no-cache"
+        return response
+
 CLIENT_HEADER = "x-a2t-client"
 AUDIO_EXTENSIONS = {".wav", ".mp3", ".m4a", ".mp4", ".mov", ".aac", ".flac", ".ogg", ".opus", ".webm", ".mkv", ".aiff"}
 WHISPER_MODELS = {  # name → approximate download size
@@ -61,6 +87,7 @@ class ProcessRequest(BaseModel):
     ollama_model: str = Field(DEFAULT_OLLAMA_MODEL, max_length=120)
     think: bool = False
     device: Literal["cpu", "mps"] = "cpu"
+    engine: Literal["whisper", "elevenlabs"] = "whisper"  # "elevenlabs" uploads the audio to the cloud: opt-in per run
 
     @field_validator("model")
     @classmethod
@@ -82,6 +109,10 @@ class ProcessRequest(BaseModel):
     @classmethod
     def _glossary(cls, v: list[str]) -> list[str]:
         return [t.strip()[:80] for t in v if t.strip()]
+
+
+class SettingsUpdate(BaseModel):
+    elevenlabs_enabled: bool
 
 
 class DictionaryText(BaseModel):
@@ -131,6 +162,26 @@ def ollama_status(host: str | None = None) -> dict[str, Any]:
     except Exception as exc:
         return {"ok": False, "models": [], "error": f"Cannot reach Ollama ({type(exc).__name__}). "
                                                    "Start the Ollama app or run `ollama serve`."}
+
+
+def elevenlabs_status(enabled: bool = False) -> dict[str, Any]:
+    """What the UI needs to know about the optional ElevenLabs engine. Never includes the API key.
+
+    `enabled` is the master switch (saved setting); `active` is what actually applies: on AND a key present.
+    """
+    cfg = eleven_mod.load_config()
+    return {
+        "enabled": enabled,
+        "active": enabled and cfg.configured,
+        "configured": cfg.configured,
+        "model": cfg.model,
+        "voices": [{"name": v.name, "id": v.id} for v in cfg.voices],
+        "use_speaker_library": cfg.use_speaker_library,
+        "keyterms": cfg.keyterms,
+        "env_file": str(cfg.env_file) if cfg.env_file else None,
+        "env_hint": str(cfg.env_file or eleven_mod.suggested_env_path()),
+        "warnings": list(cfg.warnings),
+    }
 
 
 _json_cache: dict[tuple[str, float], Any] = {}
@@ -184,6 +235,9 @@ def summarize(session: Session) -> dict[str, Any]:
         "ollama_model": t_meta.get("ollama_model"),
         "segments_kept_raw": t_meta.get("segments_kept_raw"),
         "dictionary_replacements": t_meta.get("dictionary_replacements", 0),
+        "engine": t_meta.get("engine", "whisper"),
+        "elevenlabs_model": t_meta.get("elevenlabs_model"),
+        "elevenlabs_speakers": t_meta.get("elevenlabs_speakers"),
     }
 
 
@@ -199,12 +253,16 @@ def trash(path: Path) -> Path:
 
 
 # ---- app --------------------------------------------------------------------------------------
-def create_app(root: Path, extra_hosts: tuple[str, ...] = (), dictionary_path: Path | None = None) -> FastAPI:
+def create_app(root: Path, extra_hosts: tuple[str, ...] = (), dictionary_path: Path | None = None,
+               settings_path: Path | None = None) -> FastAPI:
     recording = RecordingManager(root)
     jobs = JobManager(dictionary_path)
 
     def dict_path() -> Path:
         return dictionary_path or dictionary_mod.default_path()
+
+    def current_settings() -> settings_mod.Settings:
+        return settings_mod.load(settings_path)    # read fresh: another tab or process may have changed it
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -234,7 +292,9 @@ def create_app(root: Path, extra_hosts: tuple[str, ...] = (), dictionary_path: P
     # -- status & health
     @app.get("/api/status")
     def status():
-        return {"recording": recording.snapshot(), "job": jobs.snapshot()}
+        return {"recording": recording.snapshot(), "job": jobs.snapshot(), "build": build_id(),
+                # lets every open tab notice the switch being flipped in another tab
+                "elevenlabs_active": current_settings().elevenlabs_enabled and eleven_mod.load_config().configured}
 
     @app.get("/api/health")
     def health(refresh_devices: bool = False):
@@ -246,6 +306,7 @@ def create_app(root: Path, extra_hosts: tuple[str, ...] = (), dictionary_path: P
             "whisper_models": whisper_models_info(),
             "defaults": {"whisper_model": DEFAULT_WHISPER_MODEL, "ollama_model": DEFAULT_OLLAMA_MODEL},
             "recordings_dir": str(root),
+            "elevenlabs": elevenlabs_status(current_settings().elevenlabs_enabled),
         }
 
     # -- recording
@@ -311,6 +372,11 @@ def create_app(root: Path, extra_hosts: tuple[str, ...] = (), dictionary_path: P
             raise HTTPException(400, "This recording has no audio.")
         if not (req.transcribe or req.refine):
             raise HTTPException(400, "Nothing to do.")
+        if req.engine == "elevenlabs" and req.transcribe:
+            if not eleven_mod.load_config().configured:
+                raise HTTPException(400, "ElevenLabs is not configured. Add ELEVENLABS_API_KEY to your .env file.")
+            if not current_settings().elevenlabs_enabled:       # the master switch is enforced here, not just in the UI
+                raise HTTPException(409, "ElevenLabs is turned off. Turn it on with the ElevenLabs switch in the top bar first.")
         try:
             job = jobs.start(session, req.model_dump())
         except Conflict as exc:
@@ -367,6 +433,19 @@ def create_app(root: Path, extra_hosts: tuple[str, ...] = (), dictionary_path: P
         session.meta["duration"] = round(seconds, 1)
         session.save_meta()
         return {"session_id": session.dir.name}
+
+    # -- settings (the ElevenLabs master switch)
+    @app.get("/api/settings")
+    def get_settings():
+        enabled = current_settings().elevenlabs_enabled
+        return {"elevenlabs_enabled": enabled, "elevenlabs_active": enabled and eleven_mod.load_config().configured}
+
+    @app.put("/api/settings")
+    def put_settings(req: SettingsUpdate):
+        if req.elevenlabs_enabled and not eleven_mod.load_config().configured:
+            raise HTTPException(400, "ElevenLabs is not configured. Add ELEVENLABS_API_KEY to your .env file first.")
+        settings_mod.save(settings_mod.Settings(elevenlabs_enabled=req.elevenlabs_enabled), settings_path)
+        return get_settings()
 
     # -- personal dictionary
     def dictionary_state(text: str) -> dict[str, Any]:
@@ -440,9 +519,12 @@ def create_app(root: Path, extra_hosts: tuple[str, ...] = (), dictionary_path: P
     # -- UI
     @app.get("/")
     def index():
-        return FileResponse(STATIC / "index.html", headers={"Cache-Control": "no-cache"})
+        # The build id goes into the asset URLs (?v=...), so a browser can never reuse an old app.js/app.css,
+        # and into a <meta> tag so an open tab can tell when the server has a newer version.
+        page = (STATIC / "index.html").read_text(encoding="utf-8").replace("__BUILD__", build_id())
+        return HTMLResponse(page, headers={"Cache-Control": "no-cache"})
 
-    app.mount("/static", StaticFiles(directory=STATIC), name="static")
+    app.mount("/static", RevalidatedStatic(directory=STATIC), name="static")
     return app
 
 

@@ -13,17 +13,24 @@
       document.documentElement.classList.toggle('dark', dark);
     })();
   </script>
-  <link rel="stylesheet" href="/static/app.css">
-  <script src="/static/app.js" defer></script>
+  <meta name="a2t-build" content="__BUILD__">
+  <link rel="stylesheet" href="/static/app.css?v=__BUILD__">
+  <script src="/static/app.js?v=__BUILD__" defer></script>
   <script src="/static/vendor/alpine.min.js" defer></script>
 </head>
 
 <body class="h-full bg-slate-50 text-slate-900 antialiased dark:bg-slate-950 dark:text-slate-100"
       x-data="app()" x-init="init()" x-cloak
       @dragover.window="onDragOver($event)"
-      @keydown.escape.window="showProcess = false; confirmDelete = false; renaming = null; addDlg.open = false; if (dictOpen) closeDictionary()">
+      @keydown.escape.window="showProcess = false; confirmDelete = false; confirmEleven = false; renaming = null; addDlg.open = false; if (dictOpen) closeDictionary()">
 
 <div class="flex h-screen flex-col">
+
+  <!-- This tab is running an older version of the app than the server -->
+  <div x-show="stale" x-cloak class="flex items-center justify-center gap-3 bg-indigo-600 px-4 py-2 text-sm font-medium text-white">
+    A newer version of a2t is ready.
+    <button type="button" @click="location.reload()" class="rounded-md bg-white px-2.5 py-1 text-xs font-semibold text-indigo-700 hover:bg-indigo-50">Reload</button>
+  </div>
 
   <!-- Connection lost -->
   <div x-show="offline" x-cloak class="bg-rose-600 px-4 py-2 text-center text-sm font-medium text-white">
@@ -46,6 +53,18 @@
         <span class="size-2 animate-pulse rounded-full bg-white"></span>
         Recording <span class="tabular-nums" x-text="fmtClock(recording.elapsed || 0)"></span>
       </a>
+
+      <!-- ElevenLabs master switch: OFF by default, saved on the server -->
+      <button type="button" role="switch" :aria-checked="eleven.active ? 'true' : 'false'" @click="toggleEleven()" :disabled="elevenSwitching"
+              class="flex items-center gap-2 rounded-full border px-3 py-1.5 font-medium transition-colors disabled:opacity-60"
+              :class="eleven.active ? 'border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100 dark:border-amber-500/50 dark:bg-amber-500/15 dark:text-amber-100' : 'border-slate-200 text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800'"
+              :title="!eleven.configured ? 'ElevenLabs (cloud, optional) is not set up. Add ELEVENLABS_API_KEY to ' + eleven.env_hint : eleven.active ? 'ElevenLabs is ON: recordings processed here are uploaded to ElevenLabs, including automatic transcription after recording. Click to turn it off.' : 'ElevenLabs is OFF: everything stays on this Mac. Click to turn it on.'">
+        <span class="relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors" :class="eleven.active ? 'bg-amber-500' : 'bg-slate-300 dark:bg-slate-600'">
+          <span class="inline-block size-3 rounded-full bg-white shadow transition-transform" :class="eleven.active ? 'translate-x-3.5' : 'translate-x-0.5'"></span>
+        </span>
+        <span class="hidden sm:inline">ElevenLabs</span>
+        <span class="text-[11px] font-bold uppercase tracking-wide" x-text="!eleven.configured ? 'not set up' : eleven.active ? 'on' : 'off'"></span>
+      </button>
 
       <button type="button" @click="openDictionary()" title="Your personal dictionary of project terms"
               class="flex items-center gap-1.5 rounded-full border border-slate-200 px-3 py-1.5 font-medium text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800">
@@ -130,6 +149,7 @@
           </template>
         </ul>
       </nav>
+      <p class="border-t border-slate-100 px-4 py-2 text-[11px] text-slate-400 dark:border-slate-800" title="Version of the page you are looking at">a2t · build <span class="font-mono" x-text="pageBuild || 'dev'"></span></p>
     </aside>
 
     <!-- Main -->
@@ -203,6 +223,9 @@
               <span class="text-sm">
                 <span class="font-medium">Transcribe automatically when I stop</span>
                 <span class="block text-slate-500 dark:text-slate-400">Uses the options from your last processing run.</span>
+                <span x-show="eleven.active" x-cloak class="mt-1 block text-xs font-medium text-amber-700 dark:text-amber-300">ElevenLabs is ON: the audio will be uploaded to ElevenLabs automatically. Turn it off with the switch in the top bar to stay on this Mac.</span>
+                <span x-show="!eleven.active" class="mt-1 block text-xs text-slate-500 dark:text-slate-400">Runs on this Mac<span x-show="eleven.configured" x-cloak> (ElevenLabs is off: use the switch in the top bar to change that)</span>.</span>
+              </span>
               </span>
             </label>
           </div>
@@ -271,7 +294,17 @@
                   <template x-if="session.duration"><span>· <span x-text="fmtDuration(session.duration)"></span></span></template>
                   <span>· <span x-text="trackLabel(session.tracks)"></span></span>
                   <template x-if="session.language"><span>· <span class="uppercase" x-text="session.language"></span></span></template>
+                  <span x-show="session.engine === 'elevenlabs'" x-cloak class="rounded-full bg-amber-100 px-2 py-0.5 text-xs font-medium text-amber-800 dark:bg-amber-500/15 dark:text-amber-200" title="This recording was transcribed in the cloud with ElevenLabs">ElevenLabs</span>
                 </p>
+                <details x-show="session.engine === 'elevenlabs' && elevenSpeakerRows(session).length" x-cloak class="mt-2 text-xs text-slate-500 dark:text-slate-400">
+                  <summary class="cursor-pointer select-none hover:text-slate-700 dark:hover:text-slate-200">How ElevenLabs labelled the speakers</summary>
+                  <div class="mt-1.5 space-y-0.5">
+                    <p>To name a voice permanently, put its id in your <code class="rounded bg-slate-100 px-1 dark:bg-slate-800">.env</code> as <code class="rounded bg-slate-100 px-1 dark:bg-slate-800">ELEVENLABS_VOICE_1=Name:id</code>.</p>
+                    <template x-for="r in elevenSpeakerRows(session)" :key="r.track + r.id">
+                      <p><span class="font-mono" x-text="r.id"></span> → <span class="font-medium text-slate-700 dark:text-slate-200" x-text="r.label"></span> <span class="opacity-60" x-text="'(' + r.track + ')'"></span></p>
+                    </template>
+                  </div>
+                </details>
               </div>
               <div class="flex flex-wrap items-center gap-2">
                 <button type="button" @click="openProcess()" :disabled="jobRunning || session.status === 'empty'"
@@ -359,7 +392,10 @@
               <div class="mt-6 rounded-xl border border-dashed border-slate-300 px-6 py-12 text-center dark:border-slate-700">
                 <p class="font-medium" x-text="session.status === 'empty' ? 'This recording has no audio.' : 'Not transcribed yet'"></p>
                 <p class="mt-1 text-sm text-slate-500 dark:text-slate-400" x-show="session.status !== 'empty'">Transcribe it to get a searchable transcript with speakers.</p>
-                <button x-show="session.status !== 'empty'" type="button" @click="openProcess()" class="mt-4 rounded-lg bg-indigo-600 px-4 py-2 text-sm font-semibold text-white hover:bg-indigo-500">Transcribe</button>
+                <div x-show="session.status !== 'empty'" class="mt-4 flex flex-wrap items-center justify-center gap-2">
+                  <button type="button" @click="openProcess()" class="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-semibold text-white hover:bg-indigo-500">Transcribe</button>
+                  
+                </div>
               </div>
             </template>
 
@@ -476,7 +512,7 @@
           <label class="flex items-start gap-3">
             <input type="checkbox" x-model="proc.transcribe" :disabled="!hasRaw" class="mt-0.5 size-4 shrink-0 rounded accent-indigo-600">
             <span class="text-sm"><span class="font-medium">Transcribe &amp; identify speakers</span>
-              <span class="block text-slate-500 dark:text-slate-400">Speech to text with Whisper, then work out who said what. Runs on this Mac.</span></span>
+              <span class="block text-slate-500 dark:text-slate-400" x-text="proc.useEleven ? 'Speech to text and speaker identification by ElevenLabs (see below). Nothing is run on this Mac for this step.' : 'Speech to text with Whisper, then work out who said what. Runs on this Mac.'"></span></span>
           </label>
           <label class="flex items-start gap-3">
             <input type="checkbox" x-model="proc.refine" :disabled="!hasRaw && !proc.transcribe" class="mt-0.5 size-4 shrink-0 rounded accent-indigo-600">
@@ -484,6 +520,48 @@
               <span class="block text-slate-500 dark:text-slate-400">A local AI model fixes misheard names and terms. It never changes who said what or when.</span></span>
           </label>
         </fieldset>
+
+        <!-- ElevenLabs (cloud): the master switch is in the top bar (off by default); this ticks it per run -->
+        <div class="rounded-lg border p-3 transition-colors"
+             :class="proc.useEleven && proc.transcribe ? 'border-amber-300 bg-amber-50/70 dark:border-amber-500/40 dark:bg-amber-500/10' : 'border-slate-200 dark:border-slate-800'">
+          <label class="flex items-start gap-3" :class="eleven.active && proc.transcribe ? '' : 'opacity-70'">
+            <input type="checkbox" x-model="proc.useEleven" :disabled="!eleven.active || !proc.transcribe" class="mt-0.5 size-4 shrink-0 rounded accent-indigo-600">
+            <span class="text-sm">
+              <span class="font-medium">Use ElevenLabs for this run
+                <span class="ml-1 rounded px-1.5 py-0.5 text-[11px] font-semibold" :class="eleven.active ? 'bg-amber-100 text-amber-800 dark:bg-amber-500/20 dark:text-amber-200' : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300'" x-text="eleven.active ? 'cloud · switch is ON' : 'cloud · switch is OFF'"></span></span>
+              <span class="block text-slate-500 dark:text-slate-400">Uses ElevenLabs' Scribe speech-to-text, with its own speaker identification, instead of Whisper on this Mac.</span>
+            </span>
+          </label>
+
+          <p x-show="eleven.configured && !eleven.active" x-cloak class="mt-2 pl-7 text-xs text-slate-500 dark:text-slate-400">
+            ElevenLabs is turned off, so this run uses Whisper on this Mac.
+            <button type="button" @click="confirmEleven = true" class="font-medium text-indigo-600 underline hover:text-indigo-500 dark:text-indigo-400">Turn it on…</button>
+          </p>
+          <p x-show="eleven.active && proc.transcribe && !proc.useEleven" x-cloak class="mt-2 pl-7 text-xs text-slate-500 dark:text-slate-400">Unticked: this run uses Whisper on this Mac. The ElevenLabs switch stays on for other recordings.</p>
+          <p x-show="eleven.active && !proc.transcribe" x-cloak class="mt-2 pl-7 text-xs text-slate-500 dark:text-slate-400">Tick “Transcribe &amp; identify speakers” above to use it.</p>
+          <p x-show="!eleven.configured" x-cloak class="mt-2 pl-7 text-xs text-slate-500 dark:text-slate-400">
+            Not set up. Add <code class="rounded bg-slate-100 px-1 dark:bg-slate-800">ELEVENLABS_API_KEY=…</code> to
+            <code class="break-all rounded bg-slate-100 px-1 dark:bg-slate-800" x-text="eleven.env_hint"></code>, then reload the page.
+          </p>
+
+          <div x-show="proc.useEleven && proc.transcribe" x-cloak class="mt-3 space-y-2 pl-7 text-xs text-amber-900 dark:text-amber-100">
+            <p><strong>This recording's audio will be uploaded to ElevenLabs</strong> and billed to your ElevenLabs account. A recording with both a microphone and system track is uploaded as two files. The clean-up with Ollama still runs on this Mac, on the text only.</p>
+            <p>Cancel stops waiting, but an upload already sent can't be recalled.</p>
+            <div x-show="eleven.voices.length">
+              <span class="font-medium">Voices from your .env:</span>
+              <span class="ml-1 inline-flex flex-wrap gap-1.5 align-middle">
+                <template x-for="v in eleven.voices" :key="v.id">
+                  <span class="rounded-full bg-white/70 px-2 py-0.5 ring-1 ring-amber-300 dark:bg-slate-900/50 dark:ring-amber-500/40"><span x-text="v.name"></span> <span class="font-mono opacity-70" x-text="v.id"></span></span>
+                </template>
+              </span>
+            </div>
+            <p x-show="eleven.use_speaker_library" class="opacity-80">Speaker-library matching is on (set in .env).</p>
+            <p x-show="eleven.keyterms" class="opacity-80">Your dictionary and terms are sent as key terms (set in .env; ElevenLabs may charge extra).</p>
+            <ul x-show="eleven.warnings.length" class="list-disc space-y-1 pl-4 text-rose-700 dark:text-rose-300">
+              <template x-for="w in eleven.warnings" :key="w"><li x-text="w"></li></template>
+            </ul>
+          </div>
+        </div>
 
         <div x-show="refineBlocked" x-cloak class="rounded-lg bg-rose-50 p-3 text-sm text-rose-800 dark:bg-rose-500/10 dark:text-rose-200">
           <strong>Ollama isn't running.</strong> Open the Ollama app (or run <code class="rounded bg-rose-100 px-1 dark:bg-rose-500/20">ollama serve</code>), then reopen this dialog — or untick the clean-up step.
@@ -517,7 +595,7 @@
         <details class="rounded-lg border border-slate-200 dark:border-slate-800">
           <summary class="cursor-pointer select-none px-3 py-2.5 text-sm font-medium">Advanced</summary>
           <div class="space-y-4 border-t border-slate-200 px-3 py-4 dark:border-slate-800">
-            <label class="block" x-show="proc.transcribe">
+            <label class="block" x-show="proc.transcribe && !proc.useEleven">
               <span class="text-sm font-medium">Whisper model</span>
               <select x-model="proc.model" class="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-900">
                 <template x-for="m in (health?.whisper_models ?? [])" :key="m.name">
@@ -541,7 +619,7 @@
               <span class="text-sm"><span class="font-medium">Let the AI “think” first</span>
                 <span class="block text-slate-500 dark:text-slate-400">About 20× slower, and in testing it rewrote people's words more. Leave off unless you have a reason.</span></span>
             </label>
-            <label class="flex items-start gap-3" x-show="proc.transcribe">
+            <label class="flex items-start gap-3" x-show="proc.transcribe && !proc.useEleven">
               <input type="checkbox" :checked="proc.device === 'mps'" @change="proc.device = $event.target.checked ? 'mps' : 'cpu'" class="mt-0.5 size-4 shrink-0 rounded accent-indigo-600">
               <span class="text-sm"><span class="font-medium">Use the Apple GPU <span class="rounded bg-amber-100 px-1.5 py-0.5 text-[11px] font-semibold text-amber-800 dark:bg-amber-500/20 dark:text-amber-200">experimental</span></span>
                 <span class="block text-slate-500 dark:text-slate-400">May be faster; less proven than the default.</span></span>
@@ -553,16 +631,35 @@
       </div>
 
       <div class="flex items-center justify-between gap-3 border-t border-slate-200 bg-slate-50 px-5 py-4 dark:border-slate-800 dark:bg-slate-900/60">
-        <p class="text-xs text-slate-500" x-show="proc.transcribe && modelInfo && !modelInfo.downloaded" x-cloak>First run downloads the <strong x-text="proc.model"></strong> model (<span x-text="modelInfo?.size"></span>).</p>
-        <span x-show="!(proc.transcribe && modelInfo && !modelInfo.downloaded)"></span>
+        <p class="text-xs text-slate-500" x-show="proc.transcribe && !proc.useEleven && modelInfo && !modelInfo.downloaded" x-cloak>First run downloads the <strong x-text="proc.model"></strong> model (<span x-text="modelInfo?.size"></span>).</p>
+        <span x-show="!(proc.transcribe && !proc.useEleven && modelInfo && !modelInfo.downloaded)"></span>
         <div class="flex gap-2">
           <button type="button" @click="showProcess = false" class="rounded-lg border border-slate-300 px-4 py-2 text-sm font-medium hover:bg-white dark:border-slate-700 dark:hover:bg-slate-800">Cancel</button>
-          <button type="button" @click="startProcess()" :disabled="processing || refineBlocked || !(proc.transcribe || proc.refine)"
+          <button type="button" @click="startProcess()" :disabled="processing || refineBlocked || elevenBlocked || !(proc.transcribe || proc.refine)"
                   class="inline-flex items-center gap-2 rounded-lg bg-indigo-600 px-4 py-2 text-sm font-semibold text-white hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-50">
             <svg x-show="processing" class="size-4 animate-spin" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="9" stroke="currentColor" stroke-opacity=".3" stroke-width="3"/><path d="M21 12a9 9 0 0 0-9-9" stroke="currentColor" stroke-width="3" stroke-linecap="round"/></svg>
             Start
           </button>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ===================== TURN ON ELEVENLABS ===================== -->
+  <div x-show="confirmEleven" x-cloak x-transition.opacity class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4" @click.self="confirmEleven = false">
+    <div class="w-full max-w-md rounded-2xl bg-white p-6 shadow-xl dark:bg-slate-900" role="alertdialog" aria-modal="true" aria-labelledby="eleven-title">
+      <h2 id="eleven-title" class="text-lg font-semibold">Turn on ElevenLabs?</h2>
+      <p class="mt-2 text-sm text-slate-600 dark:text-slate-300">While the switch is on, ElevenLabs (cloud) transcribes your recordings instead of Whisper on this Mac:</p>
+      <ul class="mt-3 list-disc space-y-1.5 pl-5 text-sm text-slate-600 dark:text-slate-300">
+        <li><strong>The audio is uploaded to ElevenLabs</strong> and billed to your ElevenLabs account.</li>
+        <li>That includes the <strong>automatic transcription right after you stop a recording</strong>.</li>
+        <li>A recording with a microphone and a system track is uploaded as two files.</li>
+        <li>The clean-up with Ollama and your dictionary still run on this Mac, on the text only.</li>
+      </ul>
+      <p class="mt-3 text-sm text-slate-600 dark:text-slate-300">You can turn it off any time with the same switch. In the Process dialog you can still pick Whisper for a single recording. The switch is remembered until you turn it off.</p>
+      <div class="mt-5 flex justify-end gap-2">
+        <button type="button" @click="confirmEleven = false" class="rounded-lg border border-slate-300 px-4 py-2 text-sm font-medium hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800">Cancel</button>
+        <button type="button" @click="setEleven(true)" :disabled="elevenSwitching" class="rounded-lg bg-amber-500 px-4 py-2 text-sm font-semibold text-white hover:bg-amber-400 disabled:opacity-60">Turn on ElevenLabs</button>
       </div>
     </div>
   </div>

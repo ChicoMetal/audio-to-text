@@ -8,7 +8,7 @@ record ──► transcribe (Whisper, local) ──► refine (Ollama, local) �
  (+ optional mic)            with timestamps         filler words — never adds content
 ```
 
-Everything runs locally. Nothing leaves your machine.
+Everything runs locally by default: nothing leaves your machine. The one exception is the optional [ElevenLabs engine](#elevenlabs-optional-cloud-engine), which is **off** unless you turn on its switch in the web app.
 
 ## Requirements
 
@@ -86,7 +86,7 @@ a2t web              # opens http://127.0.0.1:8765
 ```
 
 - **Record** system audio and/or your microphone with live level meters, a timer and warnings if a source is silent. Recording runs in the background: closing the tab doesn't stop it, and a red "Recording" pill follows you around the app.
-- **Process** with a dialog for language, number of speakers, meeting context, names/terms, and models. Optional **auto-transcribe when you stop**. Progress is shown per stage (Whisper → speaker identification → Ollama clean-up), with a Cancel button. Processing keeps running if you close the tab.
+- **Process** with a dialog for language, number of speakers, meeting context, names/terms, and models, plus the optional **ElevenLabs** cloud engine: a master **switch in the top bar**, off by default. Optional **auto-transcribe when you stop**. Progress is shown per stage (Whisper → speaker identification → Ollama clean-up), with a Cancel button. Processing keeps running if you close the tab.
 - **Read** the transcript with speakers in colour, **search** with next/previous, **filter by speaker**, and flip between **Cleaned** and **Original** (the text before the AI clean-up, with your dictionary already applied) to check the AI's edits. Sentences the AI's edit was rejected for are underlined.
 - **Listen along**: click any sentence or timestamp to jump the audio there; the current sentence is highlighted and followed.
 - **Dictionary**: manage your project terms, or select a word in a transcript and add it to the dictionary on the spot (see above).
@@ -95,7 +95,7 @@ a2t web              # opens http://127.0.0.1:8765
 - **Import** an audio/video file by button or by dropping it on the page. **Delete** moves a recording to the Trash (recoverable).
 - Light/dark follows macOS; the button in the header overrides it.
 
-Everything stays on your Mac. The server listens on `127.0.0.1` only (there is no option to expose it, since there is no login). It also rejects requests whose `Host` header isn't `localhost`/`127.0.0.1` and requires a custom header on every state-changing request, so a web page you happen to visit can't start recordings or read transcripts through your browser.
+Everything stays on your Mac (unless you turn on the ElevenLabs switch). The server listens on `127.0.0.1` only (there is no option to expose it, since there is no login). It also rejects requests whose `Host` header isn't `localhost`/`127.0.0.1` and requires a custom header on every state-changing request, so a web page you happen to visit can't start recordings or read transcripts through your browser.
 
 Same `--out-dir` / `A2T_RECORDINGS_DIR` as the CLI: `a2t web --out-dir ~/Meetings`. Options: `--port`, `--no-open`.
 
@@ -147,8 +147,8 @@ Language is auto-detected; force it with `--language es` (recommended for mixed-
 |---|---|---|
 | `a2t web` | Browser interface | `--port`, `--no-open`, `--out-dir` |
 | `a2t record` | Record system audio and/or mic (Ctrl+C to stop) | `--mic/--no-mic`, `--system/--no-system`, `--mic-device`, `-n/--name`, `-d/--duration`, `--out-dir` |
-| `a2t process [TARGET]` | Transcribe + identify speakers + clean up | everything below, plus `--skip-refine` |
-| `a2t transcribe [TARGET]` | Whisper + speaker identification only | `-m/--model`, `-l/--language`, `-g/--glossary`, `-c/--context`, `--me`, `--speaker-label`, `--diarize/--no-diarize`, `-s/--speakers`, `--device cpu\|mps` |
+| `a2t process [TARGET]` | Transcribe + identify speakers + clean up | everything below, plus `--skip-refine` and `--engine` |
+| `a2t transcribe [TARGET]` | Whisper + speaker identification only | `-m/--model`, `-l/--language`, `-g/--glossary`, `-c/--context`, `--me`, `--speaker-label`, `--diarize/--no-diarize`, `-s/--speakers`, `--device cpu\|mps`, `--engine whisper\|elevenlabs` |
 | `a2t refine [TARGET]` | Ollama clean-up of an existing transcript | `-o/--ollama-model`, `--ollama-host`, `-c/--context`, `-g/--glossary`, `--think/--no-think` |
 | `a2t rename "Speaker 1=Maria" ...` | Name detected speakers (or merge two) | `--session` |
 | `a2t dictionary add\|remove\|list\|test\|apply\|path` | Your personal term dictionary | `apply --all` |
@@ -168,6 +168,9 @@ Language is auto-detected; force it with `--language es` (recommended for mixed-
 | `A2T_DEVICE` | `cpu` | `mps` for the experimental Apple-GPU backend |
 | `A2T_DICTIONARY` | `~/.config/audio-to-text/dictionary.txt` | Personal dictionary file |
 | `A2T_CACHE_DIR` | `~/.cache/audio-to-text` | Compiled audio helper and speaker models |
+| `A2T_ENV_FILE` | | Path of the `.env` file to use (see ElevenLabs below) |
+| `A2T_SETTINGS_FILE` | `~/.config/audio-to-text/settings.json` | Where the web app saves the ElevenLabs switch |
+| `ELEVENLABS_*` | | ElevenLabs settings; normally set in `.env` (table below) |
 
 ### Where things are stored
 
@@ -175,6 +178,8 @@ Language is auto-detected; force it with `--language es` (recommended for mixed-
 |---|---|
 | Recordings and transcripts | `./recordings/<date>_<name>/` (or `--out-dir`) |
 | Personal dictionary | `~/.config/audio-to-text/dictionary.txt` |
+| The ElevenLabs switch | `~/.config/audio-to-text/settings.json` (absent = off) |
+| ElevenLabs credentials and voices | `.env` (first found: `$A2T_ENV_FILE`, `./.env`, the project folder's `.env`, `~/.config/audio-to-text/.env`); git-ignored |
 | System-audio helper, speaker models | `~/.cache/audio-to-text/` |
 | Whisper models | `~/.cache/huggingface/hub/` |
 | Ollama models | managed by Ollama |
@@ -210,6 +215,48 @@ Transcripts keep who said what, and a segment is split exactly where the speaker
 
 How reliable is it? The embedding model and clustering threshold were chosen by testing on real multi-speaker recordings with known speaker counts (4, 2, 2, 2 speakers): the chosen settings got all four right, and held across a range of thresholds rather than a single lucky value. That is a small test set, so treat auto-detection as good-not-perfect, especially with very similar voices, heavy crosstalk or poor audio. Overlapping speech is assigned to one speaker. The embedding model is English-trained but handled the Chinese test recording; it is untested on Spanish meetings.
 
+## ElevenLabs (optional cloud engine)
+
+Instead of Whisper on your Mac you can have a recording transcribed by [ElevenLabs'](https://elevenlabs.io/docs/api-reference/speech-to-text/convert) speech-to-text (Scribe), which also labels who is speaking.
+
+> **It uploads your audio to ElevenLabs and is billed to your ElevenLabs account.** So it is behind a **master switch that is OFF by default** and is only ever turned on by you, by hand. While it is off the flow is fully disabled: the web app can't use it and the server refuses it. The Ollama clean-up and your dictionary still run on this Mac, on the text.
+
+**Setup:** put your key in `.env` (git-ignored; `.env.example` shows every setting):
+
+```bash
+ELEVENLABS_API_KEY=sk_...
+ELEVENLABS_VOICE_1=Maria García:speaker_id_here     # Name:id  (one line per voice)
+ELEVENLABS_VOICE_2=Juan:speaker_id_here
+```
+
+| Setting | Default | |
+|---|---|---|
+| `ELEVENLABS_API_KEY` | | Required. Without it the option is greyed out |
+| `ELEVENLABS_VOICE_<n>=Name:id` / `ELEVENLABS_VOICES=Name:id,Name:id` | none | Names for the speakers ElevenLabs reports |
+| `ELEVENLABS_STT_MODEL` | `scribe_v3` | Transcription model |
+| `ELEVENLABS_KEYTERMS` | `false` | Send your dictionary and "names & terms" to ElevenLabs as key terms (they charge extra) |
+| `ELEVENLABS_USE_SPEAKER_LIBRARY` | `false` | Match speakers against your ElevenLabs workspace's speaker library |
+| `ELEVENLABS_BASE_URL` | `https://api.elevenlabs.io` | For data-residency servers; plain `http://` is refused except for localhost |
+
+`.env` is re-read on every run, so editing it needs no restart.
+
+**The switch (web app):** the **ElevenLabs** switch in the top bar is **off** on a fresh install. Click it to turn ElevenLabs on (a confirmation explains what is uploaded); click it again to turn it off, which needs no confirmation. The state is saved on the server, so it survives restarts and is the same in every tab and browser; the header shows an amber **ON** whenever it is on.
+
+- **Off** (default): everything runs on this Mac. The ElevenLabs option in the Process dialog is greyed out, and the server refuses requests for it even from an old tab or a script.
+- **On:** ElevenLabs is the default engine for processing in the web app, **including the automatic transcription right after you stop a recording**. In the Process dialog, "Use ElevenLabs for this run" starts ticked; untick it to use Whisper for that one recording without touching the switch.
+- It can't be turned on without an API key in `.env`.
+
+**Command line:** the switch doesn't apply there. `a2t process --engine elevenlabs` is itself the explicit opt-in for that one command, and the default stays Whisper.
+
+**How it differs from the local path**
+- Whisper and the on-device speaker identification are skipped; ElevenLabs labels the speakers. Your microphone track is still exactly **"Me"**; a recording with a mic and a system track is uploaded as two files (two billable uploads).
+- **Voices:** a voice is a name plus the **speaker id as ElevenLabs reports it**. Any speaker whose id matches gets that name; everyone else becomes `Speaker 1`, `Speaker 2`…. After an ElevenLabs run, the web app lists the ids it saw under *How ElevenLabs labelled the speakers*, so you can copy them into `.env`.
+- **Caveat:** plain ids like `speaker_0` are numbered **per recording** (the first voice detected in that file), so a name tied to one is wrong whenever that person isn't detected first. The app warns about this. Names are only reliable with ids that stay the same across recordings, such as ElevenLabs speaker-library ids.
+- Progress is an estimate (the API reports none). **Cancel** stops waiting, but an upload already sent can't be recalled.
+- The transcript header and the session badge say it was transcribed with ElevenLabs.
+
+**What has been tested:** the request/response handling against the documented API and a stand-in server (including errors, cancellation, and the switch: off by default, enforced by the server, shared across tabs, and followed by automatic transcription), and a few short real calls with synthetic speech: diarization into two speakers, the `scribe_v3` model, and the optional key-terms setting (it fixed a misheard product name). **Not verified:** how a speaker-library match shows up in the response (ElevenLabs doesn't document it, and I had no registered speaker to try), and whether it beats Whisper on your meetings. Try both on a real recording before relying on it.
+
 ## How the transcript stays reliable
 
 - **Whisper settings** that avoid hallucinations on meeting audio: voice-activity filtering, no cross-segment context carry-over, temperature fallback, repetition-loop removal.
@@ -226,6 +273,7 @@ How reliable is it? The embedding model and clustering threshold were chosen by 
 - **"Ollama isn't running" / model not installed:** open the Ollama app (or `ollama serve`) and `ollama pull <model>`; or use `--skip-refine` to transcribe without it. `a2t doctor` shows what's missing.
 - **First transcription is slow to start:** it is downloading the Whisper model (and ~47 MB of speaker models). Later runs reuse them.
 - **Permission prompts come back:** macOS periodically asks you to re-confirm Screen & System Audio Recording. Re-allow it and restart the terminal.
+- **ElevenLabs errors** ("rejected the API key", "too many requests"…): check `ELEVENLABS_API_KEY` in your `.env` and your ElevenLabs usage limits. Messages never include the key.
 - **A recording shows as "Empty":** the app was killed mid-recording (see *Stopping and restarting*). The `.wav` is still in its folder.
 - **Words keep being mis-transcribed:** add them to the [dictionary](#dictionary-teach-it-your-projects-words), and give the meeting a context.
 - Ollama on another host: `--ollama-host http://host:11434`.
@@ -239,7 +287,7 @@ src/audio_to_text/
   recorder.py    system + microphone recorders      pipeline.py   transcribe / diarize / refine a session
   transcribe.py  faster-whisper wrapper             refine.py     Ollama cleanup + faithfulness checks
   diarize.py     who-spoke-when + word assignment   transcript.py  data model, merge, rendering
-  dictionary.py  personal term corrections
+  dictionary.py  personal term corrections         elevenlabs.py  optional cloud engine (.env, API client)
   recording.py   start/finish a recording (CLI + web)  web/   FastAPI server, Alpine.js + Tailwind UI
   cli.py         `a2t` commands
 tests/           pytest suite (`pytest -q`)

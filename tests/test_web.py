@@ -1,4 +1,7 @@
 import json
+import os
+import re
+from pathlib import Path
 import time
 
 import numpy as np
@@ -100,7 +103,7 @@ def test_job_runs_reports_progress_and_can_be_cancelled(env, monkeypatch):
     client, root, _ = env
     s = make_session(root, transcript=False)
 
-    def slow_transcribe(session, model, language, glossary, prompt, me, label, progress, device, diarize, speakers, dictionary):
+    def slow_transcribe(session, model, language, glossary, prompt, me, label, progress, device, diarize, speakers, dictionary, **kw):
         for i in range(100):
             progress("Transcribing system", i, 100)
             time.sleep(0.02)
@@ -239,3 +242,202 @@ def test_dictionary_apply_to_one_or_all_sessions(env):
     everything = client.post("/api/dictionary/apply", headers=H, json={}).json()
     assert everything["sessions_changed"] == 1 and everything["details"][0]["session_id"] == b.dir.name  # a is already fixed
     assert client.post("/api/dictionary/apply", headers=H, json={"session_id": "nope"}).status_code == 404
+
+
+# ---- optional ElevenLabs engine ---------------------------------------------------------------------------------
+SECRET = "sk_SUPER_SECRET_API_KEY_VALUE"
+
+
+def configure_elevenlabs(tmp_path, monkeypatch, extra=""):
+    env = tmp_path / "eleven.env"
+    env.write_text(f"ELEVENLABS_API_KEY={SECRET}\nELEVENLABS_VOICE_1=Ana:lib_ana\n{extra}")
+    monkeypatch.setenv("A2T_ENV_FILE", str(env))
+
+
+def test_health_reports_elevenlabs_status_and_never_the_key(env, monkeypatch):
+    client, _, tmp = env
+    off = client.get("/api/health").json()["elevenlabs"]
+    assert off["configured"] is False and off["voices"] == [] and off["env_hint"].endswith(".env")
+    configure_elevenlabs(tmp, monkeypatch, "ELEVENLABS_VOICE_2=Pat:speaker_3\n")
+    r = client.get("/api/health")
+    on = r.json()["elevenlabs"]
+    assert on["configured"] is True and on["model"] == "scribe_v3" and on["keyterms"] is False
+    assert on["voices"] == [{"name": "Ana", "id": "lib_ana"}, {"name": "Pat", "id": "speaker_3"}]
+    assert any("Pat" in w and "per recording" in w for w in on["warnings"])        # generic ids are flagged
+    assert SECRET not in r.text                                                    # the key never leaves the server
+
+
+def test_elevenlabs_is_off_by_default_and_refused_when_not_configured(env, monkeypatch):
+    client, root, tmp = env
+    s = make_session(root, "e", transcript=False)
+    url = f"/api/sessions/{s.dir.name}/process"
+    seen = {}
+
+    def fake_transcribe(session, *args, **kwargs):
+        seen.update(kwargs)
+
+    monkeypatch.setattr(server.pipeline, "transcribe_session", fake_transcribe)
+    assert client.post(url, headers=H, json={"refine": False, "engine": "elevenlabs"}).status_code == 400   # no key yet
+    assert client.post(url, headers=H, json={"engine": "other"}).status_code == 422
+    assert client.post(url, headers=H, json={"refine": False}).status_code == 200                           # default request
+    for _ in range(50):
+        if client.get("/api/status").json()["job"]["state"] == "done":
+            break
+        time.sleep(0.05)
+    assert seen["engine"] == "whisper"                                                                      # → stays local
+
+
+def test_elevenlabs_engine_reaches_the_pipeline_when_configured(env, monkeypatch):
+    client, root, tmp = env
+    configure_elevenlabs(tmp, monkeypatch)
+    assert client.put("/api/settings", headers=H, json={"elevenlabs_enabled": True}).status_code == 200   # the master switch
+    s = make_session(root, "e2", transcript=False)
+    seen = {}
+    monkeypatch.setattr(server.pipeline, "transcribe_session", lambda session, *a, **k: seen.update(k))
+    r = client.post(f"/api/sessions/{s.dir.name}/process", headers=H, json={"refine": False, "engine": "elevenlabs"})
+    assert r.status_code == 200
+    for _ in range(50):
+        if client.get("/api/status").json()["job"]["state"] == "done":
+            break
+        time.sleep(0.05)
+    assert seen["engine"] == "elevenlabs"
+
+
+def test_session_summary_reports_the_engine(env):
+    client, root, _ = env
+    s = make_session(root, "eng")
+    meta = {"title": "T", "tracks": ["system"], "speakers": ["Ana"], "engine": "elevenlabs", "elevenlabs_model": "scribe_v3",
+            "elevenlabs_speakers": {"system": {"lib_ana": "Ana"}}}
+    save_json(s.raw_json, [Segment(0, 1, "Hi.", "Ana")], meta)
+    d = client.get(f"/api/sessions/{s.dir.name}").json()
+    assert d["engine"] == "elevenlabs" and d["elevenlabs_model"] == "scribe_v3" and d["elevenlabs_speakers"] == {"system": {"lib_ana": "Ana"}}
+    assert client.get(f"/api/sessions/{make_session(root, 'plain').dir.name}").json()["engine"] == "whisper"
+
+
+def test_static_files_must_be_revalidated_so_browsers_never_run_stale_code(env):
+    client, _, _ = env
+    for path in ("/static/app.js", "/static/app.css"):
+        first = client.get(path)
+        assert first.status_code == 200 and first.headers["cache-control"] == "no-cache"
+        again = client.get(path, headers={"If-None-Match": first.headers["etag"]})
+        assert again.status_code == 304                       # cheap when unchanged
+    assert client.get("/").headers["cache-control"] == "no-cache"
+
+
+def test_page_carries_a_build_id_that_busts_caches_and_detects_stale_tabs(env):
+    client, _, _ = env
+    page = client.get("/").text
+    build = client.get("/api/status").json()["build"]
+    assert re.fullmatch(r"[0-9a-f]{10}", build)
+    assert f'content="{build}"' in page                                  # the tab knows which build it runs
+    assert f"/static/app.js?v={build}" in page and f"/static/app.css?v={build}" in page   # old copies can't be reused
+    assert "__BUILD__" not in page
+
+
+def test_build_id_changes_when_the_ui_files_change(env):
+    client, _, _ = env
+    before = client.get("/api/status").json()["build"]
+    css = server.STATIC / "app.css"
+    stat = css.stat()
+    try:
+        os.utime(css, ns=(stat.st_atime_ns, stat.st_mtime_ns + 5_000_000_000))
+        assert client.get("/api/status").json()["build"] != before
+    finally:
+        os.utime(css, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    assert client.get("/api/status").json()["build"] == before
+
+
+# ---- the ElevenLabs master switch ---------------------------------------------------------------------------------
+def settings_file():
+    return Path(os.environ["A2T_SETTINGS_FILE"])
+
+
+def wait_done(client):
+    for _ in range(60):
+        job = client.get("/api/status").json()["job"]
+        if job and job["state"] in ("done", "error", "cancelled"):
+            return job
+        time.sleep(0.05)
+
+
+def test_the_switch_is_off_by_default_everywhere(env):
+    client, _, _ = env
+    assert client.get("/api/settings").json() == {"elevenlabs_enabled": False, "elevenlabs_active": False}
+    health = client.get("/api/health").json()["elevenlabs"]
+    assert health["enabled"] is False and health["active"] is False
+    assert client.get("/api/status").json()["elevenlabs_active"] is False
+    assert not settings_file().exists()                                     # nothing is written until someone turns it on
+
+
+def test_cannot_turn_the_switch_on_without_a_key_and_needs_the_client_header(env, monkeypatch):
+    client, _, tmp = env
+    assert client.put("/api/settings", headers=H, json={"elevenlabs_enabled": True}).status_code == 400
+    assert client.get("/api/settings").json()["elevenlabs_enabled"] is False
+    configure_elevenlabs(tmp, monkeypatch)
+    assert client.put("/api/settings", json={"elevenlabs_enabled": True}).status_code == 403   # cross-site pages can't flip it
+    assert client.put("/api/settings", headers=H, json={"elevenlabs_enabled": "yes please"}).status_code == 422
+    assert client.get("/api/settings").json()["elevenlabs_enabled"] is False
+    assert client.put("/api/settings", headers=H, json={"elevenlabs_enabled": False}).status_code == 200   # turning OFF never needs a key
+
+
+def test_the_switch_persists_and_is_reported_everywhere(env, monkeypatch):
+    client, _, tmp = env
+    configure_elevenlabs(tmp, monkeypatch)
+    r = client.put("/api/settings", headers=H, json={"elevenlabs_enabled": True})
+    assert r.json() == {"elevenlabs_enabled": True, "elevenlabs_active": True}
+    assert json.loads(settings_file().read_text()) == {"elevenlabs_enabled": True}                   # survives a restart
+    assert client.get("/api/health").json()["elevenlabs"]["active"] is True
+    assert client.get("/api/status").json()["elevenlabs_active"] is True                              # other tabs notice
+    client.put("/api/settings", headers=H, json={"elevenlabs_enabled": False})
+    assert client.get("/api/status").json()["elevenlabs_active"] is False
+
+
+def test_switch_on_but_key_removed_is_not_active(env, monkeypatch):
+    client, _, tmp = env
+    configure_elevenlabs(tmp, monkeypatch)
+    client.put("/api/settings", headers=H, json={"elevenlabs_enabled": True})
+    (tmp / "eleven.env").write_text("")                                      # the key disappears from .env
+    h = client.get("/api/health").json()["elevenlabs"]
+    assert h["enabled"] is True and h["configured"] is False and h["active"] is False
+    assert client.get("/api/status").json()["elevenlabs_active"] is False
+
+
+def test_off_means_off_the_server_refuses_elevenlabs_even_from_an_old_tab(env, monkeypatch):
+    client, root, tmp = env
+    configure_elevenlabs(tmp, monkeypatch)                                   # key present, switch NOT turned on
+    s = make_session(root, "off", transcript=False)
+    seen = []
+    monkeypatch.setattr(server.pipeline, "transcribe_session", lambda session, *a, **k: seen.append(k["engine"]))
+    url = f"/api/sessions/{s.dir.name}/process"
+    r = client.post(url, headers=H, json={"refine": False, "engine": "elevenlabs"})
+    assert r.status_code == 409 and "turned off" in r.json()["detail"]
+    assert client.get("/api/status").json()["job"] is None and seen == []   # nothing started, nothing uploaded
+    assert client.post(url, headers=H, json={"refine": False, "engine": "whisper"}).status_code == 200
+    wait_done(client)
+    assert seen == ["whisper"]
+
+
+def test_on_allows_elevenlabs_and_whisper_stays_available_per_run(env, monkeypatch):
+    client, root, tmp = env
+    configure_elevenlabs(tmp, monkeypatch)
+    client.put("/api/settings", headers=H, json={"elevenlabs_enabled": True})
+    s = make_session(root, "on", transcript=False)
+    seen = []
+    monkeypatch.setattr(server.pipeline, "transcribe_session", lambda session, *a, **k: seen.append(k["engine"]))
+    url = f"/api/sessions/{s.dir.name}/process"
+    assert client.post(url, headers=H, json={"refine": False, "engine": "elevenlabs"}).status_code == 200
+    wait_done(client)
+    assert client.post(url, headers=H, json={"refine": False, "engine": "whisper"}).status_code == 200
+    wait_done(client)
+    assert seen == ["elevenlabs", "whisper"]
+
+
+def test_settings_file_problems_mean_off():
+    from audio_to_text import settings as st
+    path = settings_file()
+    assert st.load() == st.Settings(False)                                   # missing
+    for junk in ("not json", "[]", '{"elevenlabs_enabled": "true"}', '{"elevenlabs_enabled": 1}', ""):
+        path.write_text(junk)
+        assert st.load().elevenlabs_enabled is False, junk                   # corrupt / wrong type: only a real `true` counts
+    st.save(st.Settings(True))
+    assert st.load().elevenlabs_enabled is True

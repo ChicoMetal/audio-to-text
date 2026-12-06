@@ -7,14 +7,16 @@ from pathlib import Path
 from typing import Callable
 
 from . import diarize as diarize_mod
+from . import elevenlabs as eleven_mod
 from . import refine as refine_mod
-from .audio import SILENT
+from .audio import SILENT, duration as audio_duration
 from .dictionary import Dictionary
 from .session import Session
 from .transcribe import Transcriber, build_prompt
 from .transcript import Segment, drop_echo, format_ts, load_json, render_markdown, save_json
 
 TRACK_ORDER = ["system", "mic", "audio"]
+ENGINES = ("whisper", "elevenlabs")
 
 Progress = Callable[[str, float, float], None]
 
@@ -45,7 +47,20 @@ def transcribe_session(
     diarize: bool = True,
     num_speakers: int | None = None,
     dictionary: Dictionary | None = None,
+    engine: str = "whisper",
+    eleven_config: "eleven_mod.Config | None" = None,
+    eleven_client=None,
 ) -> tuple[list[Segment], dict]:
+    """Transcribe every track of a session.
+
+    `engine="whisper"` (default) runs entirely on this Mac. `engine="elevenlabs"` uploads the audio to
+    the ElevenLabs API (see elevenlabs.py) and uses its speaker labels instead of the local diarization.
+    """
+    if engine not in ENGINES:
+        raise ValueError(f"Unknown engine '{engine}'. Use one of: {', '.join(ENGINES)}.")
+    eleven = (eleven_config or eleven_mod.load_config()) if engine == "elevenlabs" else None
+    if eleven and not eleven.configured:
+        raise eleven_mod.ElevenLabsError("ElevenLabs is not configured: add ELEVENLABS_API_KEY to your .env file.")
     dictionary = dictionary if dictionary is not None else Dictionary.load()
     terms = list(dict.fromkeys([*dictionary.glossary(), *(glossary or [])]))  # dictionary terms first
     names = [t for t in TRACK_ORDER if t in session.tracks]
@@ -57,9 +72,10 @@ def transcribe_session(
     # The mic track is "you" whenever there is also a system track; every other track is diarized.
     mic_is_me = "mic" in active and "system" in active
     fallback_labels = {"mic": me, "system": "Remote"} if len(active) > 1 else {}
-    transcriber = Transcriber(model, device)
+    transcriber = Transcriber(model, device) if engine == "whisper" else None
     whisper_prompt = build_prompt(terms, prompt)
     dictionary_hits: Counter = Counter()
+    eleven_speakers: dict[str, dict[str, str]] = {}   # per track: ElevenLabs speaker id → label (helps fill in .env voices)
 
     segments: list[Segment] = []
     info: dict = {}
@@ -69,11 +85,21 @@ def transcribe_session(
             if on_progress:
                 on_progress(f"Transcribing {_t}", pos, total)
 
-        track_segments, track_info = transcriber.transcribe(
-            session.track_path(track), language=language, prompt=whisper_prompt, on_progress=progress)
-
         labelled = False
-        if diarize and not (track == "mic" and mic_is_me):
+        if eleven:
+            track_is_me = track == "mic" and mic_is_me
+            track_segments, track_info, ids = _transcribe_elevenlabs(
+                eleven, session.track_path(track), track, language=language, diarize=diarize and not track_is_me,
+                num_speakers=num_speakers, terms=terms, fixed_speaker=me if track_is_me else None,
+                speaker_label=speaker_label, on_progress=on_progress, client=eleven_client)
+            labelled = track_is_me or (diarize and bool(ids))
+            if ids:
+                eleven_speakers[track] = ids
+        else:
+            track_segments, track_info = transcriber.transcribe(
+                session.track_path(track), language=language, prompt=whisper_prompt, on_progress=progress)
+
+        if not eleven and diarize and not (track == "mic" and mic_is_me):
             try:
                 def dprogress(done: float, total: float, _t: str = track) -> None:
                     if on_progress:
@@ -97,7 +123,7 @@ def transcribe_session(
         segments += track_segments
         info.setdefault("language", track_info["language"])
         info["duration"] = max(info.get("duration", 0), track_info["duration"] + offset)
-        if not language and track_info["language_probability"] >= 0.7:
+        if not language and (track_info["language_probability"] or 0) >= 0.7 and track_info["language"]:
             language = track_info["language"]  # reuse for the next track: short tracks detect poorly
 
     echo_dropped = 0
@@ -110,7 +136,10 @@ def transcribe_session(
         "created": session.meta.get("created"),
         "tracks": active,
         "skipped_silent_tracks": skipped,
-        "whisper_model": model,
+        "engine": engine,
+        "whisper_model": model if engine == "whisper" else None,
+        "elevenlabs_model": eleven.model if eleven else None,
+        "elevenlabs_speakers": eleven_speakers or None,
         "echo_segments_dropped": echo_dropped,
         "speakers": _speaker_names(segments),
         "dictionary_replacements": sum(dictionary_hits.values()),
@@ -120,6 +149,33 @@ def transcribe_session(
     save_json(session.raw_json, segments, meta)
     session.raw_md.write_text(render_markdown(segments, meta["title"], _info_lines(meta)))
     return segments, meta
+
+
+def _transcribe_elevenlabs(
+    config: "eleven_mod.Config", path: Path, track: str, *, language: str | None, diarize: bool,
+    num_speakers: int | None, terms: list[str], fixed_speaker: str | None, speaker_label: str,
+    on_progress: Progress | None, client=None,
+) -> tuple[list[Segment], dict, dict[str, str]]:
+    """One track through the ElevenLabs API → (segments, info like Whisper's, {speaker id → label})."""
+    label = f"Transcribing {track} with ElevenLabs"
+    seconds = audio_duration(path)
+
+    def waiting(elapsed: float, estimate: float) -> None:
+        if on_progress:
+            on_progress(label, min(elapsed / estimate, 0.95), 1.0)   # an estimate: the API reports no progress
+
+    if on_progress:
+        on_progress(label, 0.0, 1.0)
+    result = eleven_mod.transcribe_file(
+        config, path, language=language, diarize=diarize, num_speakers=num_speakers, keyterms=terms,
+        duration_hint=seconds, on_wait=waiting, client=client)
+    if on_progress:
+        on_progress(label, 1.0, 1.0)
+    segments, ids = eleven_mod.build_segments(
+        result.words, config.voices, fixed_speaker=fixed_speaker, prefix=speaker_label)
+    info = {"language": result.language, "language_probability": result.language_probability,
+            "duration": round(result.duration or seconds or (segments[-1].end if segments else 0.0), 1)}
+    return segments, info, ids
 
 
 def _speaker_names(segments: list[Segment]) -> list[str]:
@@ -222,7 +278,10 @@ def _info_lines(meta: dict) -> list[str]:
     lines.append(f"Tracks: {', '.join(meta.get('tracks', []))}")
     if meta.get("speakers"):
         lines.append(f"Speakers: {', '.join(meta['speakers'])}")
-    lines.append(f"Transcribed with Whisper `{meta.get('whisper_model')}`")
+    if meta.get("engine") == "elevenlabs":
+        lines.append(f"Transcribed with ElevenLabs `{meta.get('elevenlabs_model')}` (audio uploaded to ElevenLabs)")
+    else:
+        lines.append(f"Transcribed with Whisper `{meta.get('whisper_model')}`")
     if meta.get("ollama_model"):
         lines.append(
             f"Cleaned with Ollama `{meta['ollama_model']}` "
