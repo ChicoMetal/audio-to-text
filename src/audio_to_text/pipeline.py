@@ -9,6 +9,8 @@ from typing import Callable
 from . import diarize as diarize_mod
 from . import elevenlabs as eleven_mod
 from . import refine as refine_mod
+from . import settings as settings_mod
+from . import voices as voices_mod
 from .audio import SILENT, duration as audio_duration
 from .dictionary import Dictionary
 from .session import Session
@@ -50,6 +52,9 @@ def transcribe_session(
     engine: str = "whisper",
     eleven_config: "eleven_mod.Config | None" = None,
     eleven_client=None,
+    voice_registry: "voices_mod.Registry | None" = None,
+    voice_settings: "settings_mod.Settings | None" = None,
+    embedder=None,
 ) -> tuple[list[Segment], dict]:
     """Transcribe every track of a session.
 
@@ -75,6 +80,7 @@ def transcribe_session(
     transcriber = Transcriber(model, device) if engine == "whisper" else None
     whisper_prompt = build_prompt(terms, prompt)
     dictionary_hits: Counter = Counter()
+    label_track: dict[str, str] = {}                   # speaker label → the track it was heard on (for voice recognition)
     eleven_usage: dict[str, dict] = {}                 # per track: what ElevenLabs charged
     eleven_speakers: dict[str, dict[str, str]] = {}   # per track: ElevenLabs speaker id → label (helps fill in .env voices)
 
@@ -117,6 +123,9 @@ def transcribe_session(
                 seg.speaker = me if track == "mic" and mic_is_me else fallback_labels.get(track)
 
         dictionary_hits.update(dictionary.apply_segments(track_segments))  # "calc" → "KalC", etc.
+        for seg in track_segments:
+            if seg.speaker:
+                label_track.setdefault(seg.speaker, track)
 
         offset = session.tracks[track].get("offset", 0.0)
         for seg in track_segments:
@@ -150,9 +159,28 @@ def transcribe_session(
         "diarization_error": diarization_error,
         **info,
     }
+    meta.update({"speaker_tracks": label_track, "speaker_prefix": speaker_label, "me_label": me})
+    if diarize:
+        _recognize_known_voices(session, segments, meta, active, voice_registry, voice_settings, embedder)
+    meta["speakers"] = _speaker_names(segments)
     save_json(session.raw_json, segments, meta)
     session.raw_md.write_text(render_markdown(segments, meta["title"], _info_lines(meta)))
     return segments, meta
+
+
+def _recognize_known_voices(session: Session, segments: list[Segment], meta: dict, tracks: list[str],
+                            registry=None, settings=None, embedder=None) -> None:
+    """Name speakers whose voice is in the registry (see voices.py). Never fails the transcription."""
+    try:
+        registry = registry if registry is not None else voices_mod.Registry.load()
+        if not registry.people:                                       # nothing to compare with: skip the model entirely
+            return
+        matches = voices_mod.recognize(
+            segments, meta, tracks, voices_mod.TrackAudio(session), registry,
+            settings or settings_mod.load(), embedder or voices_mod.DEFAULT_EMBEDDER)
+        voices_mod.apply_matches(segments, meta, matches)
+    except Exception as exc:                                         # e.g. model unavailable offline
+        meta["voice_recognition_error"] = f"{type(exc).__name__}: {exc}"
 
 
 def _transcribe_elevenlabs(
@@ -210,6 +238,7 @@ def rename_speakers(session: Session, mapping: dict[str, str]) -> list[str]:
         segments, meta = load_json(json_path)
         for seg in segments:
             seg.speaker = mapping.get(seg.speaker, seg.speaker)
+        _follow_renames(meta, mapping)
         meta["speakers"] = _speaker_names(segments)
         save_json(json_path, segments, meta)
         md_path.write_text(render_markdown(segments, meta["title"], _info_lines(meta)))
@@ -217,6 +246,146 @@ def rename_speakers(session: Session, mapping: dict[str, str]) -> list[str]:
     if not updated:
         raise FileNotFoundError(f"No transcript in {session.dir}. Run `a2t transcribe` first.")
     return updated
+
+
+def _follow_renames(meta: dict, mapping: dict[str, str]) -> None:
+    """Keep the voice-match bookkeeping pointing at the right speaker names after a rename."""
+    matches = meta.get("speaker_matches")
+    if not matches:
+        return
+    for old, new in mapping.items():
+        if old not in matches or old == new:
+            continue
+        entry = matches.pop(old)
+        if entry.get("status") != "suggested":       # you named a suggested speaker yourself: the suggestion is moot
+            matches[new] = entry
+    meta["speaker_tracks"] = {mapping.get(k, k): v for k, v in (meta.get("speaker_tracks") or {}).items()}
+
+
+# ---- known voices: operations on an existing recording ---------------------------------------------------------------
+def _transcripts(session: Session) -> list[tuple[Path, Path]]:
+    return [(j, m) for j, m in [(session.raw_json, session.raw_md), (session.final_json, session.final_md)] if j.exists()]
+
+
+def _primary(session: Session) -> tuple[list[Segment], dict]:
+    files = _transcripts(session)
+    if not files:
+        raise FileNotFoundError(f"No transcript in {session.dir}. Run `a2t transcribe` first.")
+    return load_json(files[-1][0])                                   # cleaned if it exists, else raw (same speakers/times)
+
+
+def _update_all(session: Session, change: Callable[[list[Segment], dict], None]) -> None:
+    """Apply the same change to the raw and the cleaned transcript and re-render their Markdown."""
+    for json_path, md_path in _transcripts(session):
+        segments, meta = load_json(json_path)
+        change(segments, meta)
+        meta["speakers"] = _speaker_names(segments)
+        save_json(json_path, segments, meta)
+        md_path.write_text(render_markdown(segments, meta["title"], _info_lines(meta)))
+
+
+def recognize_session(session: Session, registry_path: Path | None = None, settings=None, embedder=None,
+                      apply: bool = True) -> dict[str, "voices_mod.Match"]:
+    """Compare the still-unnamed speakers of a recording with the known voices (and, if `apply`, label/suggest)."""
+    segments, meta = _primary(session)
+    registry = voices_mod.Registry.load(registry_path)
+    matches = voices_mod.recognize(segments, meta, list(session.tracks), voices_mod.TrackAudio(session), registry,
+                                   settings or settings_mod.load(), embedder or voices_mod.DEFAULT_EMBEDDER)
+    if apply and matches:
+        _update_all(session, lambda segs, m: voices_mod.apply_matches(segs, m, matches))
+    return matches
+
+
+def voice_scores(session: Session, registry_path: Path | None = None, settings=None, embedder=None) -> dict[str, dict]:
+    """For each still-unnamed speaker: how much they sound like each known person, and what the app would decide.
+
+    Changes nothing. The decision comes from the same code that names speakers, so it can be trusted for tuning.
+    """
+    segments, meta = _primary(session)
+    registry = voices_mod.Registry.load(registry_path)
+    settings = settings or settings_mod.load()
+    prefix = meta.get("speaker_prefix", "Speaker")
+    labels = [l for l in dict.fromkeys(s.speaker for s in segments) if voices_mod.is_generic(l, prefix)]
+    prints = voices_mod.prints_for(segments, labels, list(session.tracks), voices_mod.TrackAudio(session),
+                                   embedder or voices_mod.DEFAULT_EMBEDDER, meta.get("speaker_tracks"), meta.get("me_label", "Me"))
+    decided = voices_mod.assign(prints, registry.people, settings, meta.get("voice_rejections"))
+    out = {}
+    for label, found in prints.items():
+        ranked = voices_mod.rank(found.vec, registry.people)
+        steady = decided[label].consistency if label in decided else (
+            voices_mod.consistency(found, ranked[0][0], settings.speaker_auto_threshold) if ranked else None)
+        out[label] = {"ranked": [(p.name, s) for p, s in ranked], "match": decided.get(label), "consistency": steady}
+    return out
+
+
+def remember_voice(session: Session, label: str, name: str | None = None, person_id: str | None = None,
+                   registry_path: Path | None = None, embedder=None) -> "voices_mod.Person":
+    """Learn how `label` sounds in this recording and add it to the registry (creating the person if needed)."""
+    segments, meta = _primary(session)
+    if label not in {s.speaker for s in segments}:
+        raise voices_mod.VoiceError(f"There is no speaker called “{label}” in this recording.")
+    prefix = meta.get("speaker_prefix", "Speaker")
+    with voices_mod.edit(registry_path) as registry:
+        person = voices_mod.learn_voice(
+            registry, segments, meta, list(session.tracks), voices_mod.TrackAudio(session), label,
+            embedder or voices_mod.DEFAULT_EMBEDDER, name=name, person_id=person_id, session_id=session.dir.name)
+
+    def mark(segs: list[Segment], m: dict) -> None:
+        shown = label
+        if voices_mod.is_generic(label, prefix):                      # "Speaker 2" + a name → it becomes that person
+            shown = person.name
+            for seg in segs:
+                if seg.speaker == label:
+                    seg.speaker = shown
+            _follow_renames(m, {label: shown})
+        info = m.setdefault("speaker_matches", {})
+        if shown != label:
+            info.pop(label, None)                                     # the suggestion for "Speaker 2" is now answered
+        info[shown] = {**info.get(shown, {}), "status": "confirmed", "person_id": person.id, "name": person.name}
+
+    _update_all(session, mark)
+    return person
+
+
+def accept_voice_suggestion(session: Session, label: str, registry_path: Path | None = None, embedder=None) -> "voices_mod.Person":
+    """“Yes, Speaker 2 is Maria”: name them, and let their voiceprint learn from this recording too."""
+    _, meta = _primary(session)
+    entry = (meta.get("speaker_matches") or {}).get(label)
+    if not entry or entry.get("status") != "suggested":
+        raise voices_mod.VoiceError(f"There is no suggestion for {label}.")
+    return remember_voice(session, label, name=entry["name"], person_id=entry["person_id"], registry_path=registry_path, embedder=embedder)
+
+
+def dismiss_voice_suggestion(session: Session, label: str) -> None:
+    """“No, that isn't them”: drop the suggestion and don't offer that person for this speaker again."""
+    def drop(_segs: list[Segment], m: dict) -> None:
+        entry = (m.get("speaker_matches") or {}).pop(label, None)
+        if entry:
+            rejected = m.setdefault("voice_rejections", {})
+            rejected[label] = sorted({*rejected.get(label, []), entry["person_id"]})
+
+    _update_all(session, drop)
+
+
+def undo_voice_match(session: Session, name: str) -> str:
+    """“That isn't Maria”: take an automatic label back (to “Speaker N”) and remember not to repeat it. Returns the old label."""
+    _, meta = _primary(session)
+    entry = (meta.get("speaker_matches") or {}).get(name)
+    if not entry or not entry.get("was"):
+        raise voices_mod.VoiceError(f"“{name}” was not named automatically, so there is nothing to undo.")
+    was, person_id = entry["was"], entry["person_id"]
+
+    def revert(segs: list[Segment], m: dict) -> None:
+        for seg in segs:
+            if seg.speaker == name:
+                seg.speaker = was
+        (m.get("speaker_matches") or {}).pop(name, None)
+        rejected = m.setdefault("voice_rejections", {})
+        rejected[was] = sorted({*rejected.get(was, []), person_id})
+        m["speaker_tracks"] = {(was if k == name else k): v for k, v in (m.get("speaker_tracks") or {}).items()}
+
+    _update_all(session, revert)
+    return was
 
 
 def refine_session(
@@ -300,6 +469,9 @@ def _info_lines(meta: dict) -> list[str]:
         )
     if meta.get("dictionary_replacements"):
         lines.append(f"Dictionary: {meta['dictionary_replacements']} term replacements")
+    auto = [v["name"] for v in (meta.get("speaker_matches") or {}).values() if v.get("status") == "auto"]
+    if auto:
+        lines.append(f"Recognised from the voice registry: {', '.join(auto)}")
     if meta.get("context"):
         lines.append(f"Context: {meta['context']}")
     return lines

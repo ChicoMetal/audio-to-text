@@ -90,6 +90,7 @@ a2t web              # opens http://127.0.0.1:8765
 - **Read** the transcript with speakers in colour, **search** with next/previous, **filter by speaker**, and flip between **Cleaned** and **Original** (the text before the AI clean-up, with your dictionary already applied) to check the AI's edits. Sentences the AI's edit was rejected for are underlined.
 - **Listen along**: click any sentence or timestamp to jump the audio there; the current sentence is highlighted and followed.
 - **Dictionary**: manage your project terms, or select a word in a transcript and add it to the dictionary on the spot (see above).
+- **Voices:** name a speaker once and click **Remember voice**; later recordings recognise them (see *Known voices*). The **Voices** button lists, renames, merges and forgets people.
 - **Rename speakers** in place (rename onto an existing name to **merge** two speakers that were split).
 - **Copy** the transcript (paste it into your AI tool) or **download** `.md` / `.json`, cleaned or original.
 - **Import** an audio/video file by button or by dropping it on the page. **Delete** moves a recording to the Trash (recoverable).
@@ -152,6 +153,7 @@ Language is auto-detected; force it with `--language es` (recommended for mixed-
 | `a2t refine [TARGET]` | Ollama clean-up of an existing transcript | `-o/--ollama-model`, `--ollama-host`, `-c/--context`, `-g/--glossary`, `--think/--no-think` |
 | `a2t rename "Speaker 1=Maria" ...` | Name detected speakers (or merge two) | `--session` |
 | `a2t dictionary add\|remove\|list\|test\|apply\|path` | Your personal term dictionary | `apply --all` |
+| `a2t speakers list\|remember\|accept\|forget\|rename\|match` | Known voices (see below) | `remember "Speaker 2" --as Maria`, `match` shows the scores |
 | `a2t list` | List recordings | |
 | `a2t devices` | List microphones | |
 | `a2t doctor` | Check the setup | `--capture` plays a sound and verifies capture |
@@ -169,6 +171,7 @@ Language is auto-detected; force it with `--language es` (recommended for mixed-
 | `A2T_DICTIONARY` | `~/.config/audio-to-text/dictionary.txt` | Personal dictionary file |
 | `A2T_CACHE_DIR` | `~/.cache/audio-to-text` | Compiled audio helper and speaker models |
 | `A2T_ENV_FILE` | | Path of the `.env` file to use (see ElevenLabs below) |
+| `A2T_SPEAKERS_FILE` | `~/.config/audio-to-text/speakers.json` | The registry of known voices |
 | `A2T_SETTINGS_FILE` | `~/.config/audio-to-text/settings.json` | Where the web app saves the ElevenLabs switch |
 | `ELEVENLABS_*` | | ElevenLabs settings; normally set in `.env` (table below) |
 
@@ -178,7 +181,8 @@ Language is auto-detected; force it with `--language es` (recommended for mixed-
 |---|---|
 | Recordings and transcripts | `./recordings/<date>_<name>/` (or `--out-dir`) |
 | Personal dictionary | `~/.config/audio-to-text/dictionary.txt` |
-| The ElevenLabs switch | `~/.config/audio-to-text/settings.json` (absent = off) |
+| The ElevenLabs switch, voice-recognition thresholds | `~/.config/audio-to-text/settings.json` (absent = ElevenLabs off, default thresholds) |
+| Known voices (voiceprints) | `~/.config/audio-to-text/speakers.json` (owner-only, `0600`) |
 | ElevenLabs credentials and voices | `.env` (first found: `$A2T_ENV_FILE`, `./.env`, the project folder's `.env`, `~/.config/audio-to-text/.env`); git-ignored |
 | System-audio helper, speaker models | `~/.cache/audio-to-text/` |
 | Whisper models | `~/.cache/huggingface/hub/` |
@@ -264,6 +268,27 @@ After an ElevenLabs transcription a label shows **what it cost**, for example `1
 - The transcript header and the session badge say it was transcribed with ElevenLabs.
 
 **What has been tested:** against the real API, the model fallback (a nonexistent model first, then Scribe v3), the credits reported in the response headers, and the dollar estimate against ElevenLabs' own figure; and the request/response handling against the documented API and a stand-in server (including errors, cancellation, and the switch: off by default, enforced by the server, shared across tabs, and followed by automatic transcription), and a few short real calls with synthetic speech: diarization into two speakers, the `scribe_v3` model, and the optional key-terms setting (it fixed a misheard product name). **Not verified:** how a speaker-library match shows up in the response (ElevenLabs doesn't document it, and I had no registered speaker to try), and whether it beats Whisper on your meetings. Try both on a real recording before relying on it.
+
+## Known voices: name someone once
+
+Naming "Speaker 2" in every recording gets old. Tell the app who someone is **once** and it recognises them in later recordings.
+
+1. **Remember.** After you name a speaker, click **Remember voice** (the prompt appears right after renaming, or use the small waveform icon on their chip). The app takes a *voiceprint* from their speech in that recording and stores it. From the command line: `a2t speakers remember Maria`, or `a2t speakers remember "Speaker 2" --as Maria`.
+2. **Recognise.** After each transcription (Whisper or ElevenLabs alike, because the comparison happens on this Mac from the saved audio), every still-unnamed speaker is compared with the voices you remembered. The result is one of:
+   - **Named automatically**, shown with its percentage and a **Not them** button (undo; that pairing isn't repeated for that speaker);
+   - **Suggested**: "Speaker 3 sounds like Maria (68%)" with **Yes, it's Maria** / **No**; confirming also teaches the voiceprint;
+   - **Left alone**: still "Speaker 3". Nothing is guessed.
+3. **It gets better with use.** Each recording you confirm someone in adds another sample of their voice. **Check known voices** re-runs the comparison on an older recording, for example after you remembered someone later.
+
+**Why you can trust the automatic names.** A wrong name on someone's words is worse than no name, so a name is applied automatically only when *all* of these hold: the voice matches clearly (≥ 0.70 similarity), it is clearly closer to that person than to anyone else remembered (by ≥ 0.12), and at least 75% of the speaker's speech matches turn by turn. That last test catches a case I hit in testing: when speaker separation lumps two similar-sounding people into one "speaker", the blend can score well, but its turns don't match individually, so you get a suggestion with a warning instead of one person's name on both people's words. One remembered person is never given to two speakers in the same recording. Anything weaker but plausible (≥ 0.50) is only a suggestion.
+
+**Your own voice:** when a recording has a microphone track, the app offers once to remember it, so you're recognised in recordings that don't have one.
+
+**Managing it:** the **Voices** button (header) lists everyone with how much speech each is based on; rename, merge two entries for the same person, or forget someone (their voiceprint is deleted; transcripts keep the names already written). *Name confident matches automatically* can be switched off there to make everything a suggestion. The thresholds live in `settings.json` (`speaker_auto_threshold`, `speaker_suggest_threshold`, `speaker_margin`, `speaker_min_consistency`). To tune them on your own recordings, `a2t speakers match` prints, for each unnamed speaker, the similarity to everyone remembered and what the app would decide, and changes nothing.
+
+**Privacy.** A voiceprint describes how a real person sounds, so treat it as personal data. It is computed on this Mac, stored in a file only you can read, never uploaded (not to ElevenLabs either) and never shown as numbers anywhere in the app. Depending on where you work, the people you remember may need to know. `a2t speakers forget NAME` or the Voices dialog removes someone.
+
+**What has been tested, and what hasn't.** With the real voice model, real Whisper and real speaker separation, using different macOS voices across *separate* recordings: the same voices in a new recording were named automatically at 96–97%; a similar-sounding stranger scored 0.62 against a remembered voice (below the 0.70 automatic line); complete strangers scored at most 0.40 and were left unnamed; and two look-alikes lumped into one speaker were not named automatically. **Not tested:** real people recorded on different days, microphones and meeting apps. Real voices will usually score lower than the synthetic ones did, so expect more suggestions and fewer automatic names at first. Use `a2t speakers match` on your own recordings and adjust the thresholds if you want it to be more or less eager.
 
 ## How the transcript stays reliable
 

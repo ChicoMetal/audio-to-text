@@ -17,4 +17,5 @@ def isolated_environment(tmp_path, monkeypatch):
     monkeypatch.setenv("A2T_ENV_FILE", str(empty_env))                      # found first → real .env files are ignored
     monkeypatch.setenv("A2T_DICTIONARY", str(tmp_path / "no-dictionary.txt"))
     monkeypatch.setenv("A2T_SETTINGS_FILE", str(tmp_path / "no-settings.json"))   # → every switch starts OFF
+    monkeypatch.setenv("A2T_SPEAKERS_FILE", str(tmp_path / "no-voices.json"))      # → nobody is "known" unless a test says so
     monkeypatch.setenv("ELEVENLABS_BASE_URL", "http://127.0.0.1:9")          # a closed local port: stray calls fail fast

@@ -364,7 +364,8 @@ def wait_done(client):
 
 def test_the_switch_is_off_by_default_everywhere(env):
     client, _, _ = env
-    assert client.get("/api/settings").json() == {"elevenlabs_enabled": False, "elevenlabs_active": False}
+    got = client.get("/api/settings").json()
+    assert (got["elevenlabs_enabled"], got["elevenlabs_active"]) == (False, False)
     health = client.get("/api/health").json()["elevenlabs"]
     assert health["enabled"] is False and health["active"] is False
     assert client.get("/api/status").json()["elevenlabs_active"] is False
@@ -386,8 +387,8 @@ def test_the_switch_persists_and_is_reported_everywhere(env, monkeypatch):
     client, _, tmp = env
     configure_elevenlabs(tmp, monkeypatch)
     r = client.put("/api/settings", headers=H, json={"elevenlabs_enabled": True})
-    assert r.json() == {"elevenlabs_enabled": True, "elevenlabs_active": True}
-    assert json.loads(settings_file().read_text()) == {"elevenlabs_enabled": True}                   # survives a restart
+    assert (r.json()["elevenlabs_enabled"], r.json()["elevenlabs_active"]) == (True, True)
+    assert json.loads(settings_file().read_text())["elevenlabs_enabled"] is True                       # survives a restart
     assert client.get("/api/health").json()["elevenlabs"]["active"] is True
     assert client.get("/api/status").json()["elevenlabs_active"] is True                              # other tabs notice
     client.put("/api/settings", headers=H, json={"elevenlabs_enabled": False})

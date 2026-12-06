@@ -19,6 +19,7 @@ from rich.text import Text
 from . import dictionary as dictionary_mod
 from . import elevenlabs as eleven_mod
 from . import settings as settings_mod
+from . import voices as voices_mod
 from . import helper, pipeline, recorder, recording, refine
 from .session import Session, list_sessions, recordings_root, resolve_target
 from .transcribe import DEFAULT_WHISPER_MODEL
@@ -179,6 +180,14 @@ def _run_transcribe(session, model, language, glossary, context, me, speaker_lab
         if asked and used and asked != used:
             console.print(f"[yellow]Note:[/yellow] {asked} is not available to your account, so {used} was used.")
         console.print(f"[bold]{eleven_mod.describe_usage(meta.get('elevenlabs_usage'))}[/bold]")
+    for name, m in (meta.get("speaker_matches") or {}).items():
+        if m.get("status") == "auto":
+            console.print(f"[green]Recognised[/green] {name} from the voice registry ({m['score']:.0%}).")
+        elif m.get("status") == "suggested":
+            console.print(f"[yellow]{name} sounds like {m['name']}[/yellow] ({m['score']:.0%}): confirm with "
+                          f"[bold]a2t speakers accept \"{name}\"[/bold]")
+    if meta.get("voice_recognition_error"):
+        console.print(f"[yellow]Voice recognition was skipped:[/yellow] {meta['voice_recognition_error']}")
     times = pipeline.talk_time(segments)
     if times:
         total = sum(times.values()) or 1
@@ -372,6 +381,126 @@ def dictionary_apply(
     """Apply the dictionary to existing transcripts (no re-transcribing needed)."""
     sessions = list_sessions(recordings_root(out_dir)) if all_sessions else [_session(target, out_dir)]
     _dictionary_apply(sessions)
+
+
+# ---- known voices ------------------------------------------------------------------------------------
+speakers_app = typer.Typer(no_args_is_help=True, help="Known voices: name someone once and they are recognised in later recordings.")
+app.add_typer(speakers_app, name="speakers")
+
+
+def _voice_fail(exc: Exception) -> typer.Exit:
+    return _fail(str(exc))
+
+
+@speakers_app.command("list")
+def speakers_list():
+    """Show the people whose voices are remembered."""
+    people = voices_mod.Registry.load().people
+    console.print(f"[dim]{voices_mod.registry_path()}[/dim]")
+    if not people:
+        console.print('Nobody yet. Name a speaker, then: [bold]a2t speakers remember "Maria"[/bold]')
+        return
+    table = Table("name", "recordings", "speech", "last updated")
+    for p in sorted(people, key=lambda p: p.name.casefold()):
+        table.add_row(p.name, str(len(p.exemplars)), f"{round(p.seconds)} s", p.updated.replace("T", " "))
+    console.print(table)
+
+
+@speakers_app.command("remember")
+def speakers_remember(
+    speaker: str = typer.Argument(..., help='A speaker in the recording: a name you gave ("Maria") or "Speaker 2".'),
+    as_name: str = typer.Option(None, "--as", help='Name to remember them as (needed for "Speaker 2").'),
+    session: str = typer.Option(None, "--session", help="Session folder (default: latest)."),
+    out_dir: Path = OutDir,
+):
+    """Remember how a speaker sounds in a recording, so later recordings can name them automatically."""
+    try:
+        person = pipeline.remember_voice(_session(session, out_dir), speaker, name=as_name)
+    except (voices_mod.VoiceError, FileNotFoundError) as exc:
+        raise _voice_fail(exc)
+    console.print(f"[green]Remembered[/green] {person.name} ({len(person.exemplars)} recording(s), {round(person.seconds)} s of speech).")
+
+
+@speakers_app.command("accept")
+def speakers_accept(
+    speaker: str = typer.Argument(..., help='The unnamed speaker with a suggestion, e.g. "Speaker 2".'),
+    session: str = typer.Option(None, "--session", help="Session folder (default: latest)."),
+    out_dir: Path = OutDir,
+):
+    """Confirm a suggestion ("Speaker 2 sounds like Maria"): names them and teaches the registry."""
+    try:
+        person = pipeline.accept_voice_suggestion(_session(session, out_dir), speaker)
+    except (voices_mod.VoiceError, FileNotFoundError) as exc:
+        raise _voice_fail(exc)
+    console.print(f"[green]{speaker} is now {person.name}.[/green]")
+
+
+@speakers_app.command("forget")
+def speakers_forget(name: str = typer.Argument(..., help="Name of the person to remove from the registry.")):
+    """Delete someone's voiceprint from the registry. Transcripts keep the names already written in them."""
+    try:
+        with voices_mod.edit() as registry:
+            person = registry.find(name)
+            if not person:
+                raise voices_mod.VoiceError(f"“{name}” is not in the registry.")
+            registry.forget(person.id)
+    except voices_mod.VoiceError as exc:
+        raise _voice_fail(exc)
+    console.print(f"[green]Forgot[/green] {name}.")
+
+
+@speakers_app.command("rename")
+def speakers_rename(old: str = typer.Argument(...), new: str = typer.Argument(...)):
+    """Change a remembered person's name."""
+    try:
+        with voices_mod.edit() as registry:
+            person = registry.find(old)
+            if not person:
+                raise voices_mod.VoiceError(f"“{old}” is not in the registry.")
+            registry.rename(person.id, new)
+    except voices_mod.VoiceError as exc:
+        raise _voice_fail(exc)
+    console.print(f"[green]Renamed[/green] {old} → {new}.")
+
+
+@speakers_app.command("match")
+def speakers_match(
+    session: str = typer.Option(None, "--session", help="Session folder (default: latest)."),
+    apply: bool = typer.Option(False, "--apply", help="Also name/suggest speakers using the current thresholds."),
+    out_dir: Path = OutDir,
+):
+    """Show how much each unnamed speaker sounds like each remembered person (to check or tune the thresholds)."""
+    target = _session(session, out_dir)
+    settings = settings_mod.load()
+    try:
+        scores = pipeline.voice_scores(target, settings=settings)
+    except (voices_mod.VoiceError, FileNotFoundError) as exc:
+        raise _voice_fail(exc)
+    if not voices_mod.Registry.load().people:
+        raise _fail("The registry is empty. Remember someone first: a2t speakers remember ...")
+    if not scores:
+        console.print("No unnamed speakers with enough clear speech in this recording.")
+    for label, info in scores.items():
+        table = Table(f"{label} sounds like", "similarity", "steady speech", "verdict")
+        match = info["match"]
+        for i, (name, score) in enumerate(info["ranked"][:5]):
+            if match and i == 0:
+                verdict = "[green]named automatically[/green]" if match.status == "auto" else "[yellow]suggested[/yellow]"
+                if match.status == "suggested" and info["consistency"] is not None and info["consistency"] < settings.speaker_min_consistency \
+                        and score >= settings.speaker_auto_threshold:
+                    verdict += " [dim](turns differ: may be two people)[/dim]"
+            else:
+                verdict = "[dim]no[/dim]"
+            steady = f"{info['consistency']:.0%}" if i == 0 and info["consistency"] is not None else ""
+            table.add_row(name, f"{score:.2f}", steady, verdict)
+        console.print(table)
+    console.print(f"[dim]auto ≥ {settings.speaker_auto_threshold:.2f}, ahead by ≥ {settings.speaker_margin:.2f}, ≥ "
+                  f"{settings.speaker_min_consistency:.0%} of speech steady; suggest ≥ {settings.speaker_suggest_threshold:.2f} "
+                  f"(change in {settings_mod.settings_path()})[/dim]")
+    if apply:
+        matches = pipeline.recognize_session(target)
+        for label, m in matches.items():
+            console.print(f"{label}: {m.status} → {m.name} ({m.score:.0%})")
 
 
 # ---- web interface ----------------------------------------------------------------------------

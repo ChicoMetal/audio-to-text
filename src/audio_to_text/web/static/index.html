@@ -22,7 +22,7 @@
 <body class="h-full bg-slate-50 text-slate-900 antialiased dark:bg-slate-950 dark:text-slate-100"
       x-data="app()" x-init="init()" x-cloak
       @dragover.window="onDragOver($event)"
-      @keydown.escape.window="showProcess = false; confirmDelete = false; confirmEleven = false; renaming = null; addDlg.open = false; if (dictOpen) closeDictionary()">
+      @keydown.escape.window="showProcess = false; confirmDelete = false; confirmEleven = false; renaming = null; addDlg.open = false; voicesOpen = false; if (dictOpen) closeDictionary()">
 
 <div class="flex h-screen flex-col">
 
@@ -70,6 +70,13 @@
         </span>
         <span class="hidden sm:inline">ElevenLabs</span>
         <span class="text-[11px] font-bold uppercase tracking-wide" x-text="!eleven.configured ? 'not set up' : eleven.active ? 'on' : 'off'"></span>
+      </button>
+
+      <button type="button" @click="openVoices()" title="People whose voices are remembered, so they are recognised in new recordings"
+              class="flex items-center gap-1.5 rounded-full border border-slate-200 px-3 py-1.5 font-medium text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800">
+        <svg class="size-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20a6.5 6.5 0 0 1 13 0M16 4.5a3.5 3.5 0 0 1 0 7M18.5 14.5a6.5 6.5 0 0 1 3 5.5"/></svg>
+        <span class="hidden sm:inline">Voices</span>
+        <span x-show="voices.people.length" x-cloak class="rounded-full bg-slate-100 px-1.5 text-[11px] tabular-nums text-slate-500 dark:bg-slate-800 dark:text-slate-400" x-text="voices.people.length"></span>
       </button>
 
       <button type="button" @click="openDictionary()" title="Your personal dictionary of project terms"
@@ -423,6 +430,13 @@
                             <span x-text="sp.name"></span>
                             <span class="text-xs font-normal opacity-70" x-text="sp.pct + '%'"></span>
                           </button>
+                          <button type="button" x-show="canRemember(sp.name)" x-cloak @click="rememberVoice(sp.name)" :disabled="voiceBusy === sp.name"
+                                  class="rounded-full p-1 opacity-60 hover:bg-black/5 hover:opacity-100 disabled:animate-pulse dark:hover:bg-white/10" title="Remember this voice, so future recordings name them automatically">
+                            <svg class="size-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M5 10v4M9 6v12M13 9v6M17 4v16M21 9v6"/></svg>
+                          </button>
+                          <span x-show="isRemembered(sp.name)" x-cloak class="p-1 opacity-70" title="Their voice is remembered: future recordings will name them automatically">
+                            <svg class="size-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5 9-10"/></svg>
+                          </span>
                           <button type="button" @click="startRename(sp.name)" class="rounded-full p-1 opacity-60 hover:bg-black/5 hover:opacity-100 dark:hover:bg-white/10" title="Rename (use an existing name to merge two speakers)">
                             <svg class="size-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20l4-1 11-11a2.1 2.1 0 0 0-3-3L5 16l-1 4z"/></svg>
                           </button>
@@ -435,6 +449,50 @@
                       </template>
                     </div>
                   </template>
+                </div>
+
+                <!-- Known voices: what was recognised, what to confirm, what to remember -->
+                <div x-show="voiceRows().length || rememberPrompt || ownVoiceTip() || (voices.people.length && hasUnnamed()) || session.voice_recognition_error" x-cloak
+                     class="mt-3 space-y-2 rounded-lg border border-slate-200 bg-white/60 p-3 text-sm dark:border-slate-800 dark:bg-slate-900/40">
+                  <template x-for="r in voiceRows()" :key="r.key">
+                    <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
+                      <template x-if="r.status === 'auto'">
+                        <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
+                          <span class="flex items-center gap-1.5"><svg class="size-4 text-emerald-600" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5 9-10"/></svg>
+                            <strong x-text="r.key"></strong> was recognised from your voices <span class="text-slate-500" x-text="'(' + r.pct + '%)'"></span></span>
+                          <button type="button" @click="undoVoice(r.key)" :disabled="voiceBusy === r.key" class="text-xs font-medium text-slate-500 underline hover:text-rose-600 disabled:opacity-50">Not them</button>
+                        </div>
+                      </template>
+                      <template x-if="r.status === 'suggested'">
+                        <div class="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+                          <span><strong x-text="r.key"></strong> sounds like <strong x-text="r.name"></strong> <span class="text-slate-500" x-text="'(' + r.pct + '%)'"></span></span>
+                          <button type="button" @click="acceptVoice(r.key)" :disabled="voiceBusy === r.key" class="rounded-md bg-indigo-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50" x-text="'Yes, it\'s ' + r.name"></button>
+                          <button type="button" @click="dismissVoice(r.key)" :disabled="voiceBusy === r.key" class="text-xs font-medium text-slate-500 underline hover:text-slate-800 disabled:opacity-50 dark:hover:text-slate-200">No</button>
+                          <span x-show="r.mixed" x-cloak class="w-full text-xs text-amber-700 dark:text-amber-300">Not named automatically: parts of this speaker's audio don't match, so it may be two people with similar voices.</span>
+                          <span x-show="!r.mixed && r.runner_up && r.runner_up_score > r.score - voices.thresholds.margin" x-cloak class="w-full text-xs text-slate-500">Close call with <span x-text="r.runner_up"></span>, so it needs your confirmation.</span>
+                        </div>
+                      </template>
+                    </div>
+                  </template>
+
+                  <div x-show="rememberPrompt" x-cloak class="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+                    <span>Remember <strong x-text="rememberPrompt?.label"></strong>'s voice, so future recordings name them automatically?</span>
+                    <button type="button" @click="rememberVoice(rememberPrompt.label)" :disabled="!!voiceBusy" class="rounded-md bg-indigo-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50">Remember voice</button>
+                    <button type="button" @click="rememberPrompt = null" class="text-xs font-medium text-slate-500 underline hover:text-slate-800 dark:hover:text-slate-200">Not now</button>
+                  </div>
+
+                  <div x-show="ownVoiceTip() && !rememberPrompt" x-cloak class="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+                    <span>Remember <strong>your own voice</strong> (from your microphone), so you're recognised in recordings that don't have one?</span>
+                    <button type="button" @click="rememberVoice('Me', 'Me')" :disabled="!!voiceBusy" class="rounded-md bg-indigo-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50">Remember my voice</button>
+                    <button type="button" @click="dismissOwnVoice()" class="text-xs font-medium text-slate-500 underline hover:text-slate-800 dark:hover:text-slate-200">No thanks</button>
+                  </div>
+
+                  <div x-show="voices.people.length && hasUnnamed()" x-cloak class="flex flex-wrap items-center gap-x-3 gap-y-1">
+                    <span class="text-slate-500 dark:text-slate-400" x-text="voiceRows().length ? 'Some speakers are still unnamed.' : 'Some speakers are still unnamed. Do any of them sound like someone you remembered?'"></span>
+                    <button type="button" @click="recognizeVoices()" :disabled="!!voiceBusy" class="rounded-md border border-slate-300 px-2.5 py-1 text-xs font-medium hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:hover:bg-slate-800" x-text="voiceBusy === 'recognize' ? 'Listening…' : 'Check known voices'"></button>
+                  </div>
+
+                  <p x-show="session.voice_recognition_error" x-cloak class="text-xs text-amber-700 dark:text-amber-300" x-text="'Voice recognition was skipped for this recording: ' + session.voice_recognition_error"></p>
                 </div>
 
                 <p x-show="session.dictionary_replacements" x-cloak class="mt-2 flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400">
@@ -656,6 +714,64 @@
             Start
           </button>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ===================== VOICES (registry) ===================== -->
+  <div x-show="voicesOpen" x-cloak x-transition.opacity class="fixed inset-0 z-40 flex items-end justify-center bg-slate-900/50 sm:items-center sm:p-4" @click.self="voicesOpen = false">
+    <div class="flex max-h-[92vh] w-full max-w-xl flex-col overflow-hidden rounded-t-2xl bg-white shadow-xl sm:rounded-2xl dark:bg-slate-900" role="dialog" aria-modal="true" aria-labelledby="voices-title">
+      <div class="flex items-start justify-between gap-4 border-b border-slate-200 px-5 py-4 dark:border-slate-800">
+        <div>
+          <h2 id="voices-title" class="text-lg font-semibold">Voices</h2>
+          <p class="mt-0.5 text-sm text-slate-500 dark:text-slate-400">People whose voices are remembered, so you only name them once. New recordings are compared with this list after the speakers are separated.</p>
+        </div>
+        <button type="button" @click="voicesOpen = false" class="rounded-lg p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200" aria-label="Close">
+          <svg class="size-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>
+        </button>
+      </div>
+
+      <div class="space-y-4 overflow-y-auto px-5 py-5">
+        <p x-show="!voices.people.length" x-cloak class="rounded-lg border border-dashed border-slate-300 p-4 text-center text-sm text-slate-500 dark:border-slate-700 dark:text-slate-400">
+          Nobody yet. Open a recording, name a speaker, and choose <strong>Remember voice</strong>.
+        </p>
+
+        <ul class="divide-y divide-slate-100 dark:divide-slate-800" x-show="voices.people.length">
+          <template x-for="p in voices.people" :key="p.id">
+            <li class="flex items-center gap-3 py-2.5">
+              <input type="checkbox" :value="p.id" x-model="voiceMerge" class="size-4 shrink-0 rounded accent-indigo-600" :aria-label="'Select ' + p.name + ' to merge'">
+              <div class="min-w-0 flex-1">
+                <template x-if="voiceEditId !== p.id"><div class="truncate font-medium" x-text="p.name"></div></template>
+                <template x-if="voiceEditId === p.id">
+                  <input x-init="$nextTick(() => { $el.focus(); $el.select(); })" type="text" x-model="voiceEditValue" maxlength="80"
+                         @keydown.enter.prevent="commitVoiceRename()" @keydown.escape.stop="voiceEditId = null" @blur="commitVoiceRename()"
+                         class="w-full rounded-md border border-indigo-400 bg-white px-2 py-0.5 text-sm outline-none ring-2 ring-indigo-500/30 dark:bg-slate-950">
+                </template>
+                <div class="text-xs text-slate-500 dark:text-slate-400"><span x-text="p.recordings + (p.recordings === 1 ? ' recording' : ' recordings')"></span> · <span x-text="fmtSeconds(p.seconds)"></span> of speech</div>
+              </div>
+              <button type="button" @click="startVoiceRename(p)" class="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200" title="Rename">
+                <svg class="size-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20l4-1 11-11a2.1 2.1 0 0 0-3-3L5 16l-1 4z"/></svg>
+              </button>
+              <button type="button" @click="forgetVoice(p)" class="rounded-lg p-1.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-500/10" title="Forget this voice">
+                <svg class="size-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6"/></svg>
+              </button>
+            </li>
+          </template>
+        </ul>
+        <div x-show="voiceMerge.length >= 2" x-cloak class="flex items-center justify-between gap-3 rounded-lg bg-indigo-50 px-3 py-2 text-sm dark:bg-indigo-500/10">
+          <span>Same person under two names? Merge the <strong x-text="voiceMerge.length"></strong> selected.</span>
+          <button type="button" @click="mergeVoices()" class="rounded-md bg-indigo-600 px-3 py-1 text-xs font-semibold text-white hover:bg-indigo-500">Merge</button>
+        </div>
+
+        <label class="flex items-start gap-3 rounded-lg border border-slate-200 p-3 dark:border-slate-800">
+          <input type="checkbox" :checked="voices.auto_label" @change="setAutoLabel($event.target.checked)" class="mt-0.5 size-4 shrink-0 rounded accent-indigo-600">
+          <span class="text-sm"><span class="font-medium">Name confident matches automatically</span>
+            <span class="block text-slate-500 dark:text-slate-400">When off, remembered voices are only suggested and you confirm each one. Either way, a name is only applied automatically when the voice matches clearly, is clearly closer to that person than to anyone else, and the speaker's turns all match. Every automatic name has a "Not them" button.</span></span>
+        </label>
+
+        <p class="text-xs text-slate-500 dark:text-slate-400">
+          <strong>Privacy:</strong> a voiceprint describes how someone sounds, so treat it as personal data. It is computed on this Mac, kept in a file only you can read, never uploaded, and never shown here as numbers. People may need to know their voice is being remembered, depending on where you work. Forgetting someone deletes their voiceprint.
+        </p>
       </div>
     </div>
   </div>

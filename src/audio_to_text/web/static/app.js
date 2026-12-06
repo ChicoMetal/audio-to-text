@@ -111,12 +111,22 @@ function app() {
     sel: null, // { text, x, y } while words are selected in the transcript
     addDlg: { open: false, heard: '', correct: '', here: true, all: false, busy: false, error: '' },
 
+    // known voices
+    voices: { people: [], auto_label: true, thresholds: { auto: 0.7, suggest: 0.5, margin: 0.12, min_consistency: 0.75 } },
+    voicesOpen: false,
+    voiceBusy: '', // what is being worked on right now (a speaker name, or 'recognize')
+    voiceEditId: null,
+    voiceEditValue: '',
+    voiceMerge: [],
+    rememberPrompt: null, // { label } offered right after you name a speaker
+    ownVoiceDismissed: (() => { try { return localStorage.getItem('a2t.ownVoiceDismissed') === '1'; } catch { return false; } })(),
+
     // ---- lifecycle --------------------------------------------------------------------------
     async init() {
       try { this.theme = localStorage.getItem('a2t.theme') || 'system'; } catch { /* ignore */ }
       matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => this.applyTheme());
       window.addEventListener('hashchange', () => this.route());
-      await Promise.all([this.loadHealth(), this.loadSessions(), this.loadDictionary()]);
+      await Promise.all([this.loadHealth(), this.loadSessions(), this.loadDictionary(), this.loadVoices()]);
       this.route();
       for (const key of ['dictDraft', 'dictTry']) this.$watch(key, () => this.scheduleDictTest());
       document.addEventListener('selectionchange', () => { if (!getSelection()?.toString().trim()) this.sel = null; });
@@ -523,6 +533,7 @@ function app() {
         await this.loadSession();
         await this.loadSessions();
         this.toast(merged ? `Merged “${from}” into “${to}”` : `Renamed “${from}” to “${to}”`, 'success');
+        this.rememberPrompt = !merged && this.canRemember(to) ? { label: to } : null; // offer to remember their voice
       } catch (e) { this.toast(e.message, 'error'); }
     },
 
@@ -641,6 +652,100 @@ function app() {
         d.busy = false;
       }
     },
+
+    // ---- known voices -----------------------------------------------------------------------
+    async loadVoices() {
+      try { this.voices = await api('/voices'); } catch { /* shown when the dialog opens */ }
+    },
+    isGeneric(name) { return /^Speaker \d+$/.test(name || ''); },
+    get voiceMatches() { return this.session?.speaker_matches ?? {}; },
+    canRemember(name) {
+      return !!name && !this.isGeneric(name) && !!this.session?.tracks?.length && !this.isRemembered(name);
+    },
+    // "Remembered" only while that person is really still in the registry (they may have been forgotten since).
+    isRemembered(name) {
+      const m = this.voiceMatches[name];
+      return m?.status === 'confirmed' && this.voices.people.some((p) => p.id === m.person_id);
+    },
+    hasUnnamed() { return (this.transcript?.meta?.speakers ?? []).some((n) => this.isGeneric(n)); },
+    // the "what the app did / suggests" rows under the speaker chips
+    voiceRows() {
+      return Object.entries(this.voiceMatches)
+        .filter(([, m]) => m.status === 'auto' || m.status === 'suggested')
+        .map(([key, m]) => ({ key, ...m, pct: Math.round(m.score * 100), mixed: m.consistency != null && m.consistency < this.voices.thresholds.min_consistency }));
+    },
+    // Offer to remember your own voice once, from the microphone track (it's what labels you "Me").
+    ownVoiceTip() {
+      return !this.ownVoiceDismissed && this.session?.tracks?.includes('mic') && this.session?.tracks?.includes('system')
+        && (this.transcript?.meta?.speakers ?? []).includes('Me') && !this.isRemembered('Me')
+        && !this.voices.people.some((p) => p.name.toLowerCase() === 'me');
+    },
+    dismissOwnVoice() {
+      this.ownVoiceDismissed = true;
+      try { localStorage.setItem('a2t.ownVoiceDismissed', '1'); } catch { /* ignore */ }
+    },
+    async voiceAction(busyKey, call, success) {
+      this.voiceBusy = busyKey;
+      try {
+        const r = await call();
+        await this.loadSession();
+        await Promise.all([this.loadSessions(), this.loadVoices()]);
+        if (success) this.toast(success(r), 'success', 6000);
+        return r;
+      } catch (e) {
+        this.toast(e.message, 'error', 9000);
+      } finally {
+        this.voiceBusy = '';
+      }
+    },
+    async rememberVoice(label, name) {
+      this.rememberPrompt = null;
+      return this.voiceAction(label, () => api(`/sessions/${this.sid}/voices/remember`, { method: 'POST', body: { label, name: name || null } }),
+        (r) => `Remembered ${r.person.name}'s voice (${r.person.recordings} recording${r.person.recordings === 1 ? '' : 's'}). They'll be recognised next time.`);
+    },
+    acceptVoice(label) {
+      return this.voiceAction(label, () => api(`/sessions/${this.sid}/voices/accept`, { method: 'POST', body: { label } }),
+        (r) => `${label} is ${r.person.name}. Their voiceprint learned from this recording too.`);
+    },
+    dismissVoice(label) {
+      return this.voiceAction(label, () => api(`/sessions/${this.sid}/voices/dismiss`, { method: 'POST', body: { label } }), () => 'OK, not suggesting them for this speaker again.');
+    },
+    undoVoice(name) {
+      return this.voiceAction(name, () => api(`/sessions/${this.sid}/voices/undo`, { method: 'POST', body: { label: name } }),
+        (r) => `${name} is “${r.restored}” again. That match won't be repeated for this speaker.`);
+    },
+    recognizeVoices() {
+      return this.voiceAction('recognize', () => api(`/sessions/${this.sid}/voices/recognize`, { method: 'POST' }), (r) => {
+        const all = Object.values(r.matches);
+        const auto = all.filter((m) => m.status === 'auto').length, sug = all.length - auto;
+        return !all.length ? 'No known voices found among the unnamed speakers.'
+          : `${auto ? `Named ${auto} speaker${auto === 1 ? '' : 's'} from the registry` : ''}${auto && sug ? ' and ' : ''}${sug ? `${auto ? 'made ' : 'Made '}${sug} suggestion${sug === 1 ? '' : 's'}` : ''}.`;
+      });
+    },
+    async openVoices() { await this.loadVoices(); this.voiceMerge = []; this.voiceEditId = null; this.voicesOpen = true; },
+    startVoiceRename(p) { this.voiceEditId = p.id; this.voiceEditValue = p.name; },
+    async commitVoiceRename() {
+      const id = this.voiceEditId, name = this.voiceEditValue.trim();
+      this.voiceEditId = null;
+      const current = this.voices.people.find((p) => p.id === id);
+      if (!id || !name || name === current?.name) return;
+      try { await api(`/voices/${id}`, { method: 'PATCH', body: { name } }); await this.loadVoices(); } catch (e) { this.toast(e.message, 'error', 8000); }
+    },
+    async forgetVoice(p) {
+      if (!confirm(`Forget ${p.name}'s voice? Transcripts keep the names already written in them.`)) return;
+      try { await api(`/voices/${p.id}`, { method: 'DELETE' }); this.voiceMerge = this.voiceMerge.filter((i) => i !== p.id); await this.loadVoices(); if (this.sid) await this.loadSession(); this.toast(`Forgot ${p.name}.`, 'success'); }
+      catch (e) { this.toast(e.message, 'error', 8000); }
+    },
+    async mergeVoices() {
+      const people = this.voices.people.filter((p) => this.voiceMerge.includes(p.id));
+      if (people.length < 2) return;
+      try { await api('/voices/merge', { method: 'POST', body: { ids: people.map((p) => p.id), name: people[0].name } }); this.voiceMerge = []; await this.loadVoices(); this.toast(`Merged into ${people[0].name}.`, 'success'); }
+      catch (e) { this.toast(e.message, 'error', 8000); }
+    },
+    async setAutoLabel(on) {
+      try { await api('/settings', { method: 'PUT', body: { speaker_auto_label: on } }); await this.loadVoices(); } catch (e) { this.toast(e.message, 'error'); }
+    },
+    fmtSeconds(s) { return s < 90 ? `${s} s` : `${Math.round(s / 60)} min`; },
 
     // ---- import -----------------------------------------------------------------------------
     async importFile(file) {

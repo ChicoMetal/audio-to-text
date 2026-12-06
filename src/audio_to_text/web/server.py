@@ -9,6 +9,7 @@ pages cannot send without a CORS preflight that we never grant.
 from __future__ import annotations
 
 import hashlib
+from dataclasses import replace
 import json
 import platform
 import re
@@ -29,6 +30,7 @@ from .. import audio, helper, pipeline, recorder
 from .. import dictionary as dictionary_mod
 from .. import elevenlabs as eleven_mod
 from .. import settings as settings_mod
+from .. import voices as voices_mod
 from ..refine import DEFAULT_OLLAMA_MODEL, RefineError
 from ..session import META, Session, list_sessions
 from ..transcribe import DEFAULT_WHISPER_MODEL
@@ -112,7 +114,27 @@ class ProcessRequest(BaseModel):
 
 
 class SettingsUpdate(BaseModel):
-    elevenlabs_enabled: bool
+    elevenlabs_enabled: bool | None = None
+    speaker_auto_label: bool | None = None
+
+
+class RememberVoice(BaseModel):
+    label: str = Field(min_length=1, max_length=80)
+    name: str | None = Field(None, max_length=voices_mod.MAX_NAME)
+    person_id: str | None = Field(None, max_length=40)
+
+
+class SpeakerLabel(BaseModel):
+    label: str = Field(min_length=1, max_length=80)
+
+
+class PersonRename(BaseModel):
+    name: str = Field(min_length=1, max_length=voices_mod.MAX_NAME)
+
+
+class PersonMerge(BaseModel):
+    ids: list[str] = Field(min_length=2, max_length=20)
+    name: str | None = Field(None, max_length=voices_mod.MAX_NAME)
 
 
 class DictionaryText(BaseModel):
@@ -237,6 +259,8 @@ def summarize(session: Session) -> dict[str, Any]:
         "ollama_model": t_meta.get("ollama_model"),
         "segments_kept_raw": t_meta.get("segments_kept_raw"),
         "dictionary_replacements": t_meta.get("dictionary_replacements", 0),
+        "speaker_matches": t_meta.get("speaker_matches", {}),
+        "voice_recognition_error": t_meta.get("voice_recognition_error"),
         "engine": t_meta.get("engine", "whisper"),
         "elevenlabs_model": t_meta.get("elevenlabs_model"),
         "elevenlabs_model_requested": t_meta.get("elevenlabs_model_requested"),
@@ -263,7 +287,8 @@ def source_stamp(directory: Path) -> int:
 
 
 def create_app(root: Path, extra_hosts: tuple[str, ...] = (), dictionary_path: Path | None = None,
-               settings_path: Path | None = None, watch_dir: Path | None = None) -> FastAPI:
+               settings_path: Path | None = None, watch_dir: Path | None = None,
+               voices_path: Path | None = None) -> FastAPI:
     # A running server keeps the code it started with. If the files on disk are newer (an update, or a setting only
     # the new code understands), it must say so: otherwise you get confusing behaviour from a half-old program.
     watch_dir = watch_dir or Path(__file__).resolve().parents[1]
@@ -273,6 +298,9 @@ def create_app(root: Path, extra_hosts: tuple[str, ...] = (), dictionary_path: P
 
     def dict_path() -> Path:
         return dictionary_path or dictionary_mod.default_path()
+
+    def voices_file() -> Path:
+        return voices_path or voices_mod.registry_path()
 
     def current_settings() -> settings_mod.Settings:
         return settings_mod.load(settings_path)    # read fresh: another tab or process may have changed it
@@ -321,6 +349,7 @@ def create_app(root: Path, extra_hosts: tuple[str, ...] = (), dictionary_path: P
             "defaults": {"whisper_model": DEFAULT_WHISPER_MODEL, "ollama_model": DEFAULT_OLLAMA_MODEL},
             "recordings_dir": str(root),
             "elevenlabs": elevenlabs_status(current_settings().elevenlabs_enabled),
+            "voices": {"count": len(voices_mod.Registry.load(voices_file()).people), "auto_label": current_settings().speaker_auto_label},
         }
 
     # -- recording
@@ -451,15 +480,97 @@ def create_app(root: Path, extra_hosts: tuple[str, ...] = (), dictionary_path: P
     # -- settings (the ElevenLabs master switch)
     @app.get("/api/settings")
     def get_settings():
-        enabled = current_settings().elevenlabs_enabled
-        return {"elevenlabs_enabled": enabled, "elevenlabs_active": enabled and eleven_mod.load_config().configured}
+        current = current_settings()
+        return {"elevenlabs_enabled": current.elevenlabs_enabled,
+                "elevenlabs_active": current.elevenlabs_enabled and eleven_mod.load_config().configured,
+                "speaker_auto_label": current.speaker_auto_label}
 
     @app.put("/api/settings")
     def put_settings(req: SettingsUpdate):
+        if req.elevenlabs_enabled is None and req.speaker_auto_label is None:
+            raise HTTPException(400, "Nothing to change.")
         if req.elevenlabs_enabled and not eleven_mod.load_config().configured:
             raise HTTPException(400, "ElevenLabs is not configured. Add ELEVENLABS_API_KEY to your .env file first.")
-        settings_mod.save(settings_mod.Settings(elevenlabs_enabled=req.elevenlabs_enabled), settings_path)
+        changes = {k: v for k, v in req.model_dump().items() if v is not None}
+        settings_mod.save(replace(current_settings(), **changes), settings_path)          # keep every other setting as it was
         return get_settings()
+
+    # -- known voices (the speaker registry)
+    def voice_call(fn, *args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except voices_mod.VoiceError as exc:
+            raise HTTPException(400, str(exc))
+        except FileNotFoundError as exc:
+            raise HTTPException(404, str(exc))
+
+    def not_busy(session: Session) -> None:
+        if jobs.job and jobs.job.state in ("queued", "running") and jobs.job.session.dir == session.dir:
+            raise HTTPException(409, "This recording is being processed; try again when it finishes.")
+
+    def voices_state() -> dict[str, Any]:
+        s = current_settings()
+        return {"people": [p.summary() for p in sorted(voices_mod.Registry.load(voices_file()).people, key=lambda p: p.name.casefold())],
+                "auto_label": s.speaker_auto_label,
+                "thresholds": {"auto": s.speaker_auto_threshold, "suggest": s.speaker_suggest_threshold, "margin": s.speaker_margin,
+                               "min_consistency": s.speaker_min_consistency}}
+
+    @app.get("/api/voices")
+    def list_voices():
+        return voices_state()
+
+    @app.patch("/api/voices/{person_id}")
+    def rename_voice(person_id: str, req: PersonRename):
+        with voices_mod.edit(voices_file()) as registry:
+            person = voice_call(registry.rename, person_id, req.name)
+        return person.summary()
+
+    @app.delete("/api/voices/{person_id}")
+    def forget_voice(person_id: str):
+        with voices_mod.edit(voices_file()) as registry:
+            person = voice_call(registry.forget, person_id)
+        return {"forgotten": person.name}
+
+    @app.post("/api/voices/merge")
+    def merge_voices(req: PersonMerge):
+        with voices_mod.edit(voices_file()) as registry:
+            person = voice_call(registry.merge, req.ids, req.name)
+        return person.summary()
+
+    @app.post("/api/sessions/{session_id}/voices/remember")
+    def remember_voice(session_id: str, req: RememberVoice):
+        session = get_session(session_id)
+        not_busy(session)
+        person = voice_call(pipeline.remember_voice, session, req.label, req.name, req.person_id, voices_file())
+        return {"person": person.summary(), "session": summarize(session)}
+
+    @app.post("/api/sessions/{session_id}/voices/accept")
+    def accept_voice(session_id: str, req: SpeakerLabel):
+        session = get_session(session_id)
+        not_busy(session)
+        person = voice_call(pipeline.accept_voice_suggestion, session, req.label, voices_file())
+        return {"person": person.summary(), "session": summarize(session)}
+
+    @app.post("/api/sessions/{session_id}/voices/dismiss")
+    def dismiss_voice(session_id: str, req: SpeakerLabel):
+        session = get_session(session_id)
+        not_busy(session)
+        voice_call(pipeline.dismiss_voice_suggestion, session, req.label)
+        return summarize(session)
+
+    @app.post("/api/sessions/{session_id}/voices/undo")
+    def undo_voice(session_id: str, req: SpeakerLabel):
+        session = get_session(session_id)
+        not_busy(session)
+        was = voice_call(pipeline.undo_voice_match, session, req.label)
+        return {"restored": was, "session": summarize(session)}
+
+    @app.post("/api/sessions/{session_id}/voices/recognize")
+    def recognize_voices(session_id: str):
+        session = get_session(session_id)
+        not_busy(session)
+        matches = voice_call(pipeline.recognize_session, session, voices_file(), current_settings())
+        return {"matches": {k: m.to_meta() for k, m in matches.items()}, "session": summarize(session)}
 
     # -- personal dictionary
     def dictionary_state(text: str) -> dict[str, Any]:
