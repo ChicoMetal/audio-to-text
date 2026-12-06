@@ -108,6 +108,7 @@ class Job:
         self.started = time.monotonic()
         self.finished: float | None = None
         self.cancel_requested = False
+        self.usage: dict | None = None          # what ElevenLabs charged, once known
 
     def snapshot(self) -> dict[str, Any]:
         end = self.finished or time.monotonic()
@@ -120,6 +121,7 @@ class Job:
             "elapsed": round(end - self.started, 1),
             "error": self.error,
             "cancelling": self.cancel_requested and self.state == "running",
+            "usage": self.usage,
         }
 
 
@@ -170,9 +172,10 @@ class JobManager:
             if o["transcribe"] else "Connecting to Ollama…"
         try:
             if o["transcribe"]:
-                pipeline.transcribe_session(
+                _, transcript_meta = pipeline.transcribe_session(
                     job.session, o["model"], o["language"], o["glossary"], o["context"] or None, o["me"],
                     "Speaker", progress, o["device"], o["diarize"], o["speakers"], dictionary, engine=o["engine"])
+                job.usage = transcript_meta.get("elevenlabs_usage")
             if o["refine"]:
                 pipeline.refine_session(
                     job.session, o["ollama_model"], o.get("ollama_host"), o["context"], o["glossary"],

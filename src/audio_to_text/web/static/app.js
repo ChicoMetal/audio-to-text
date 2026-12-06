@@ -65,6 +65,7 @@ function app() {
     status: { recording: { active: false }, job: null },
     offline: false,
     stale: false, // this tab runs an older version of the UI than the server serves
+    restartNeeded: false, // the server is still running older code than what is now on disk
     pageBuild: document.querySelector('meta[name=a2t-build]')?.content ?? '',
     sessions: [],
     view: 'record', // 'record' | 'session'
@@ -146,6 +147,7 @@ function app() {
         this._eleSync = Date.now();
         this.loadHealth();
       }
+      this.restartNeeded = !!this.status.restart_needed;
       const serverBuild = this.status.build;
       if (serverBuild && this.pageBuild && !this.pageBuild.startsWith('__') && serverBuild !== this.pageBuild) this.stale = true;
       const job = this.status.job;
@@ -161,7 +163,7 @@ function app() {
           this.startedJobs.delete(job.id);
           this.loadSessions();
           if (job.session_id === this.sid) { this.loadSession(); }
-          if (state === 'done') this.toast('Processing finished', 'success');
+          if (state === 'done') this.toast('Processing finished' + (job.usage ? ` · ${this.usageSentence(job.usage)}` : ''), 'success', job.usage ? 9000 : 4500);
         } else if (finished && !was) {
           this.dismissedJob = job.id; // finished before this tab opened: don't resurface it
         }
@@ -344,7 +346,15 @@ function app() {
       };
     },
 
-    get eleven() { return this.health?.elevenlabs ?? { configured: false, enabled: false, active: false, voices: [], warnings: [], env_hint: '' }; },
+    get eleven() { return this.health?.elevenlabs ?? { configured: false, enabled: false, active: false, voices: [], warnings: [], env_hint: '', models: [], price_per_hour: null }; },
+    // "New recording" starts from the safe default: ElevenLabs goes back OFF (turn it on again in the top bar if this
+    // one should use it). Not while a recording is already running: that button is then just the way back to it,
+    // and silently changing where its audio goes would be wrong.
+    async newRecording() {
+      if (this.recording.active || !this.eleven.active) return;
+      await this.setEleven(false, 'New recording: ElevenLabs was turned off, so this one stays on this Mac. Turn it on in the top bar if you want it.');
+    },
+
     // The master switch. Turning it ON asks first (it uploads audio); turning it OFF is immediate.
     toggleEleven() {
       if (!this.eleven.configured) {
@@ -355,14 +365,14 @@ function app() {
         this.confirmEleven = true;
       }
     },
-    async setEleven(on) {
+    async setEleven(on, message) {
       this.elevenSwitching = true;
       try {
         await api('/settings', { method: 'PUT', body: { elevenlabs_enabled: on } });
         await this.loadHealth();
         this.confirmEleven = false;
         if (this.showProcess) this.proc.useEleven = on;
-        this.toast(on ? 'ElevenLabs is ON: recordings will be uploaded to ElevenLabs until you turn it off.' : 'ElevenLabs is OFF: everything stays on this Mac.', on ? 'warn' : 'success', 6000);
+        this.toast(message ?? (on ? 'ElevenLabs is ON: recordings will be uploaded to ElevenLabs until you turn it off.' : 'ElevenLabs is OFF: everything stays on this Mac.'), on ? 'warn' : 'success', 6000);
       } catch (e) {
         this.confirmEleven = false;
         this.toast(e.message, 'error', 8000);
@@ -371,6 +381,35 @@ function app() {
       }
     },
     get elevenBlocked() { return this.proc.useEleven && this.proc.transcribe && !this.eleven.active; },
+    // ---- ElevenLabs cost: credits are exactly what ElevenLabs reported; dollars = audio hours × the rate in .env ----
+    fmtMoney(v, cur) {
+      if (v == null) return '';
+      const sym = !cur || cur === 'usd' ? '$' : `${cur.toUpperCase()} `;
+      if (v >= 0.01) return sym + v.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+      return v >= 0.0001 ? sym + v.toFixed(4) : `<${sym}0.0001`;
+    },
+    creditsText(u) {
+      if (!u) return '';
+      if (u.credits == null && u.cost == null) return 'cost not reported';
+      const parts = [];
+      if (u.credits != null) parts.push(`${u.credits.toLocaleString()} credit${u.credits === 1 ? '' : 's'}`);
+      if (u.cost != null) parts.push(`≈ ${this.fmtMoney(u.cost, u.currency)}`);
+      return parts.join(' · ');
+    },
+    usageSentence(u) {
+      return !u ? '' : u.credits == null && u.cost == null ? 'ElevenLabs did not report what this cost.' : `ElevenLabs charged ${this.creditsText(u)}`;
+    },
+    creditsTitle(u) {
+      if (!u) return '';
+      const lines = ['What ElevenLabs charged to transcribe this recording.'];
+      if (u.credits != null) lines.push(`Credits: ${u.credits.toLocaleString()}, exactly as reported by ElevenLabs.`);
+      if (u.cost_source === 'calculated') lines.push(`Dollars: ${(u.seconds / 3600).toFixed(4)} h of audio × ${this.fmtMoney(u.rate_per_hour)}/hour (the rate set in .env). Optional surcharges such as key terms (+20%) are not included here, but are in the credits.`);
+      else if (u.cost_source === 'reported') lines.push('Dollars: as reported by ElevenLabs, before overages.');
+      else lines.push('No dollar rate is set for this model (ELEVENLABS_PRICE_PER_HOUR in .env).');
+      const tracks = Object.entries(u.per_track ?? {});
+      if (tracks.length > 1) lines.push(tracks.map(([t, x]) => `${t}: ${x.credits ?? '?'} credits`).join(', '));
+      return lines.join('\n');
+    },
     elevenSpeakerRows(s) {
       return Object.entries(s?.elevenlabs_speakers ?? {}).flatMap(([track, ids]) =>
         Object.entries(ids).map(([id, label]) => ({ track, id, label })));

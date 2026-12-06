@@ -150,7 +150,7 @@ def _run_transcribe(session, model, language, glossary, context, me, speaker_lab
 
         if engine == "elevenlabs":
             cfg = eleven_mod.load_config()
-            console.print(f"[yellow]Uploading this recording's audio to ElevenLabs[/yellow] (model {cfg.model}); "
+            console.print(f"[yellow]Uploading this recording's audio to ElevenLabs[/yellow] (model {' → '.join(cfg.models)}); "
                           "it is billed to your ElevenLabs account. Whisper is not used.")
             for warning in cfg.warnings:
                 console.print(f"[yellow]Note:[/yellow] {warning}")
@@ -174,6 +174,11 @@ def _run_transcribe(session, model, language, glossary, context, me, speaker_lab
                   f"language {meta.get('language')})")
     if meta.get("dictionary_replacements"):
         console.print(f"Dictionary: {meta['dictionary_replacements']} term replacement(s) applied.")
+    if meta.get("engine") == "elevenlabs":
+        used, asked = meta.get("elevenlabs_model"), meta.get("elevenlabs_model_requested")
+        if asked and used and asked != used:
+            console.print(f"[yellow]Note:[/yellow] {asked} is not available to your account, so {used} was used.")
+        console.print(f"[bold]{eleven_mod.describe_usage(meta.get('elevenlabs_usage'))}[/bold]")
     times = pipeline.talk_time(segments)
     if times:
         total = sum(times.values()) or 1
@@ -427,7 +432,7 @@ def doctor(
 
     eleven = eleven_mod.load_config()
     if eleven.configured:
-        ok(f"ElevenLabs is configured (model {eleven.model}, {len(eleven.voices)} voice(s)) — optional, used only with "
+        ok(f"ElevenLabs is configured (model {' → '.join(eleven.models)}, {len(eleven.voices)} voice(s)) — optional, used only with "
            "`--engine elevenlabs` or the toggle in the web UI")
     else:
         console.print(f"[dim]–[/dim] ElevenLabs is not configured (optional). Add ELEVENLABS_API_KEY to "

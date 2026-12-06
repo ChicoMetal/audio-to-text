@@ -26,6 +26,12 @@
 
 <div class="flex h-screen flex-col">
 
+  <!-- The server process is older than the code on disk: only a restart fixes that -->
+  <div x-show="restartNeeded" x-cloak class="bg-amber-500 px-4 py-2 text-center text-sm font-medium text-white">
+    a2t was updated on disk, but this server is still running the old version, so some things may misbehave.
+    Stop it (<kbd class="rounded bg-amber-600 px-1 font-mono text-xs">Ctrl+C</kbd> in the terminal) and run <code class="rounded bg-amber-600 px-1">a2t web</code> again, then reload this page.
+  </div>
+
   <!-- This tab is running an older version of the app than the server -->
   <div x-show="stale" x-cloak class="flex items-center justify-center gap-3 bg-indigo-600 px-4 py-2 text-sm font-medium text-white">
     A newer version of a2t is ready.
@@ -106,7 +112,7 @@
     <aside class="flex shrink-0 flex-col border-slate-200 bg-white md:w-80 md:border-r dark:border-slate-800 dark:bg-slate-900"
            :class="view === 'session' ? 'hidden md:flex' : 'max-h-72 border-b md:max-h-none md:border-b-0'">
       <div class="space-y-2 p-3">
-        <a href="#/" class="flex w-full items-center justify-center gap-2 rounded-lg bg-indigo-600 px-3 py-2.5 text-sm font-semibold text-white shadow-sm hover:bg-indigo-500 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600">
+        <a href="#/" @click="newRecording()" class="flex w-full items-center justify-center gap-2 rounded-lg bg-indigo-600 px-3 py-2.5 text-sm font-semibold text-white shadow-sm hover:bg-indigo-500 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600">
           <svg class="size-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="5" fill="currentColor"/><circle cx="12" cy="12" r="9"/></svg>
           New recording
         </a>
@@ -294,7 +300,9 @@
                   <template x-if="session.duration"><span>· <span x-text="fmtDuration(session.duration)"></span></span></template>
                   <span>· <span x-text="trackLabel(session.tracks)"></span></span>
                   <template x-if="session.language"><span>· <span class="uppercase" x-text="session.language"></span></span></template>
-                  <span x-show="session.engine === 'elevenlabs'" x-cloak class="rounded-full bg-amber-100 px-2 py-0.5 text-xs font-medium text-amber-800 dark:bg-amber-500/15 dark:text-amber-200" title="This recording was transcribed in the cloud with ElevenLabs">ElevenLabs</span>
+                  <span x-show="session.engine === 'elevenlabs'" x-cloak class="rounded-full bg-amber-100 px-2 py-0.5 text-xs font-medium text-amber-800 dark:bg-amber-500/15 dark:text-amber-200" title="This recording was transcribed in the cloud with ElevenLabs"><span>ElevenLabs</span><span x-show="session.elevenlabs_model" x-text="' · ' + session.elevenlabs_model"></span></span>
+                  <span x-show="session.engine === 'elevenlabs' && session.elevenlabs_model_requested && session.elevenlabs_model && session.elevenlabs_model_requested !== session.elevenlabs_model" x-cloak class="text-xs text-slate-400" x-text="'(' + session.elevenlabs_model_requested + ' was not available)'"></span>
+                  <span x-show="session.engine === 'elevenlabs' && session.elevenlabs_usage" x-cloak class="cursor-help rounded-full bg-emerald-50 px-2 py-0.5 text-xs font-semibold text-emerald-800 ring-1 ring-emerald-200 dark:bg-emerald-500/10 dark:text-emerald-200 dark:ring-emerald-500/30" :title="creditsTitle(session.elevenlabs_usage)" x-text="creditsText(session.elevenlabs_usage)"></span>
                 </p>
                 <details x-show="session.engine === 'elevenlabs' && elevenSpeakerRows(session).length" x-cloak class="mt-2 text-xs text-slate-500 dark:text-slate-400">
                   <summary class="cursor-pointer select-none hover:text-slate-700 dark:hover:text-slate-200">How ElevenLabs labelled the speakers</summary>
@@ -371,6 +379,7 @@
                   </div>
                 </div>
                 <p x-show="myJob.error" class="mt-2 whitespace-pre-line text-sm text-rose-700 dark:text-rose-300" x-text="myJob.error"></p>
+                <p x-show="myJob.state === 'done' && myJob.usage" x-cloak class="mt-2 text-sm font-medium text-emerald-800 dark:text-emerald-200" :title="creditsTitle(myJob.usage)" x-text="usageSentence(myJob.usage)"></p>
                 <ul class="mt-3 space-y-2" x-show="myJob.activities.length">
                   <template x-for="a in myJob.activities" :key="a.label">
                     <li>
@@ -533,6 +542,12 @@
             </span>
           </label>
 
+          <p x-show="eleven.configured" x-cloak class="mt-2 pl-7 text-xs text-slate-500 dark:text-slate-400">
+            Model: <code class="rounded bg-slate-100 px-1 dark:bg-slate-800" x-text="eleven.models.join(' → ')"></code>
+            (the first one your account can use; set <code class="rounded bg-slate-100 px-1 dark:bg-slate-800">ELEVENLABS_STT_MODEL</code> in .env).
+            <span x-show="eleven.price_per_hour != null">Estimated at <span x-text="fmtMoney(eleven.price_per_hour)"></span> per hour of audio.</span>
+            <span x-show="eleven.price_per_hour == null">No dollar rate set: only credits will be shown (<code class="rounded bg-slate-100 px-1 dark:bg-slate-800">ELEVENLABS_PRICE_PER_HOUR</code>).</span>
+          </p>
           <p x-show="eleven.configured && !eleven.active" x-cloak class="mt-2 pl-7 text-xs text-slate-500 dark:text-slate-400">
             ElevenLabs is turned off, so this run uses Whisper on this Mac.
             <button type="button" @click="confirmEleven = true" class="font-medium text-indigo-600 underline hover:text-indigo-500 dark:text-indigo-400">Turn it on…</button>
@@ -656,7 +671,7 @@
         <li>A recording with a microphone and a system track is uploaded as two files.</li>
         <li>The clean-up with Ollama and your dictionary still run on this Mac, on the text only.</li>
       </ul>
-      <p class="mt-3 text-sm text-slate-600 dark:text-slate-300">You can turn it off any time with the same switch. In the Process dialog you can still pick Whisper for a single recording. The switch is remembered until you turn it off.</p>
+      <p class="mt-3 text-sm text-slate-600 dark:text-slate-300">You can turn it off any time with the same switch. In the Process dialog you can still pick Whisper for a single recording. The switch is remembered until you turn it off, and it is turned off again whenever you click <strong>New recording</strong>.</p>
       <div class="mt-5 flex justify-end gap-2">
         <button type="button" @click="confirmEleven = false" class="rounded-lg border border-slate-300 px-4 py-2 text-sm font-medium hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800">Cancel</button>
         <button type="button" @click="setEleven(true)" :disabled="elevenSwitching" class="rounded-lg bg-amber-500 px-4 py-2 text-sm font-semibold text-white hover:bg-amber-400 disabled:opacity-60">Turn on ElevenLabs</button>

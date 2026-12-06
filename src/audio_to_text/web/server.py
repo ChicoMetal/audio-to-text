@@ -175,6 +175,8 @@ def elevenlabs_status(enabled: bool = False) -> dict[str, Any]:
         "active": enabled and cfg.configured,
         "configured": cfg.configured,
         "model": cfg.model,
+        "models": list(cfg.models),
+        "price_per_hour": cfg.price_per_hour(cfg.model),
         "voices": [{"name": v.name, "id": v.id} for v in cfg.voices],
         "use_speaker_library": cfg.use_speaker_library,
         "keyterms": cfg.keyterms,
@@ -237,6 +239,8 @@ def summarize(session: Session) -> dict[str, Any]:
         "dictionary_replacements": t_meta.get("dictionary_replacements", 0),
         "engine": t_meta.get("engine", "whisper"),
         "elevenlabs_model": t_meta.get("elevenlabs_model"),
+        "elevenlabs_model_requested": t_meta.get("elevenlabs_model_requested"),
+        "elevenlabs_usage": t_meta.get("elevenlabs_usage"),
         "elevenlabs_speakers": t_meta.get("elevenlabs_speakers"),
     }
 
@@ -253,8 +257,17 @@ def trash(path: Path) -> Path:
 
 
 # ---- app --------------------------------------------------------------------------------------
+def source_stamp(directory: Path) -> int:
+    """Newest modification time of the program's own Python files (nanoseconds)."""
+    return max((p.stat().st_mtime_ns for p in directory.rglob("*.py")), default=0)
+
+
 def create_app(root: Path, extra_hosts: tuple[str, ...] = (), dictionary_path: Path | None = None,
-               settings_path: Path | None = None) -> FastAPI:
+               settings_path: Path | None = None, watch_dir: Path | None = None) -> FastAPI:
+    # A running server keeps the code it started with. If the files on disk are newer (an update, or a setting only
+    # the new code understands), it must say so: otherwise you get confusing behaviour from a half-old program.
+    watch_dir = watch_dir or Path(__file__).resolve().parents[1]
+    started_with = source_stamp(watch_dir)
     recording = RecordingManager(root)
     jobs = JobManager(dictionary_path)
 
@@ -293,6 +306,7 @@ def create_app(root: Path, extra_hosts: tuple[str, ...] = (), dictionary_path: P
     @app.get("/api/status")
     def status():
         return {"recording": recording.snapshot(), "job": jobs.snapshot(), "build": build_id(),
+                "restart_needed": source_stamp(watch_dir) > started_with,
                 # lets every open tab notice the switch being flipped in another tab
                 "elevenlabs_active": current_settings().elevenlabs_enabled and eleven_mod.load_config().configured}
 

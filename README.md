@@ -233,18 +233,26 @@ ELEVENLABS_VOICE_2=Juan:speaker_id_here
 |---|---|---|
 | `ELEVENLABS_API_KEY` | | Required. Without it the option is greyed out |
 | `ELEVENLABS_VOICE_<n>=Name:id` / `ELEVENLABS_VOICES=Name:id,Name:id` | none | Names for the speakers ElevenLabs reports |
-| `ELEVENLABS_STT_MODEL` | `scribe_v3` | Transcription model |
+| `ELEVENLABS_STT_MODEL` | `scribe_v3,scribe_v2` | The Scribe model, as a comma-separated **order of preference**: the first one your account can use is used ("Scribe v3 if available"). Batch models only: `scribe_v3`, `scribe_v2`, `scribe_v2_medical`; realtime ones (`*_live`) can't take a recording |
+| `ELEVENLABS_PRICE_PER_HOUR` | `scribe_v3:0.20` | Dollars per hour of audio, used for the cost estimate: `model:price,model:price` or a single number for all models |
 | `ELEVENLABS_KEYTERMS` | `false` | Send your dictionary and "names & terms" to ElevenLabs as key terms (they charge extra) |
 | `ELEVENLABS_USE_SPEAKER_LIBRARY` | `false` | Match speakers against your ElevenLabs workspace's speaker library |
 | `ELEVENLABS_BASE_URL` | `https://api.elevenlabs.io` | For data-residency servers; plain `http://` is refused except for localhost |
 
 `.env` is re-read on every run, so editing it needs no restart.
 
-**The switch (web app):** the **ElevenLabs** switch in the top bar is **off** on a fresh install. Click it to turn ElevenLabs on (a confirmation explains what is uploaded); click it again to turn it off, which needs no confirmation. The state is saved on the server, so it survives restarts and is the same in every tab and browser; the header shows an amber **ON** whenever it is on.
+**The switch (web app):** the **ElevenLabs** switch in the top bar is **off** on a fresh install. Click it to turn ElevenLabs on (a confirmation explains what is uploaded); click it again to turn it off, which needs no confirmation. It is also turned **off automatically whenever you click "New recording"** (unless a recording is already in progress), so each new recording starts local; turn it back on from the top bar if you want it for that one. The state is saved on the server, so it survives restarts and is the same in every tab and browser; the header shows an amber **ON** whenever it is on.
 
 - **Off** (default): everything runs on this Mac. The ElevenLabs option in the Process dialog is greyed out, and the server refuses requests for it even from an old tab or a script.
 - **On:** ElevenLabs is the default engine for processing in the web app, **including the automatic transcription right after you stop a recording**. In the Process dialog, "Use ElevenLabs for this run" starts ticked; untick it to use Whisper for that one recording without touching the switch.
 - It can't be turned on without an API key in `.env`.
+
+**Which model, and what it cost.** `ELEVENLABS_STT_MODEL` in `.env` picks the model; with the default `scribe_v3,scribe_v2` the newest batch Scribe is used when your account has it and Scribe v2 otherwise (ElevenLabs' own error says which models exist, and the app remembers that, so it doesn't re-upload to find out again). The transcript header and the badge on the recording show the model that was actually used.
+
+After an ElevenLabs transcription a label shows **what it cost**, for example `12 credits · ≈ $0.0024`, on the recording, on the finished-job card, in a notification, in the Markdown header and on the command line:
+- **Credits** are exactly what ElevenLabs reports for the request (its `character-cost` response header), summed over the files uploaded. They include optional surcharges such as key terms.
+- **Dollars** are the audio duration ElevenLabs billed × the rate for that model in `ELEVENLABS_PRICE_PER_HOUR` (`$0.20`/hour for Scribe v3 by default). If a model has no rate, ElevenLabs' own dollar figure (before overages) is shown instead. In a real test, 34.7 s of audio came to $0.001928 by this formula and ElevenLabs reported $0.0019.
+- I don't read your account's usage counter for this: it updates minutes late, so a before/after difference would be wrong.
 
 **Command line:** the switch doesn't apply there. `a2t process --engine elevenlabs` is itself the explicit opt-in for that one command, and the default stays Whisper.
 
@@ -255,7 +263,7 @@ ELEVENLABS_VOICE_2=Juan:speaker_id_here
 - Progress is an estimate (the API reports none). **Cancel** stops waiting, but an upload already sent can't be recalled.
 - The transcript header and the session badge say it was transcribed with ElevenLabs.
 
-**What has been tested:** the request/response handling against the documented API and a stand-in server (including errors, cancellation, and the switch: off by default, enforced by the server, shared across tabs, and followed by automatic transcription), and a few short real calls with synthetic speech: diarization into two speakers, the `scribe_v3` model, and the optional key-terms setting (it fixed a misheard product name). **Not verified:** how a speaker-library match shows up in the response (ElevenLabs doesn't document it, and I had no registered speaker to try), and whether it beats Whisper on your meetings. Try both on a real recording before relying on it.
+**What has been tested:** against the real API, the model fallback (a nonexistent model first, then Scribe v3), the credits reported in the response headers, and the dollar estimate against ElevenLabs' own figure; and the request/response handling against the documented API and a stand-in server (including errors, cancellation, and the switch: off by default, enforced by the server, shared across tabs, and followed by automatic transcription), and a few short real calls with synthetic speech: diarization into two speakers, the `scribe_v3` model, and the optional key-terms setting (it fixed a misheard product name). **Not verified:** how a speaker-library match shows up in the response (ElevenLabs doesn't document it, and I had no registered speaker to try), and whether it beats Whisper on your meetings. Try both on a real recording before relying on it.
 
 ## How the transcript stays reliable
 

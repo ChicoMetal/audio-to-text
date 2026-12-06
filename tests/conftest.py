@@ -4,9 +4,12 @@ import os
 
 import pytest
 
+from audio_to_text import elevenlabs
+
 
 @pytest.fixture(autouse=True)
 def isolated_environment(tmp_path, monkeypatch):
+    elevenlabs._AVAILABLE.clear()      # learned model availability must not leak between tests
     for key in [k for k in os.environ if k.startswith("ELEVENLABS_")]:
         monkeypatch.delenv(key)
     empty_env = tmp_path / "empty.env"

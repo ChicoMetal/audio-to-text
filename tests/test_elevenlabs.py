@@ -280,3 +280,172 @@ def test_pipeline_refuses_elevenlabs_without_credentials(tmp_path):
         pipeline.transcribe_session(session, "tiny", engine="elevenlabs", eleven_config=Config())
     with pytest.raises(ValueError, match="Unknown engine"):
         pipeline.transcribe_session(session, "tiny", engine="other")
+
+
+# ---- which model: a preference list with fallback ---------------------------------------------------------------
+def unsupported(available, bad="scribe_v3"):
+    listed = ", ".join(f"'{m}'" for m in available)
+    return httpx.Response(400, json={"detail": {"type": "validation_error", "code": "unsupported_model", "status": "invalid_model_id",
+                                                 "param": "model_id", "message": f"'{bad}' is not a valid model_id. Available models: {listed}"}})
+
+
+def test_model_preferences_are_parsed_and_realtime_models_refused():
+    assert el.parse_models(None) == (["scribe_v3", "scribe_v2"], [])
+    assert el.parse_models("scribe_v2") == (["scribe_v2"], [])
+    assert el.parse_models(" Scribe_V3 , scribe_v2 scribe_v3 ")[0] == ["scribe_v3", "scribe_v2"]      # case/space tolerant, de-duplicated
+    models, warnings = el.parse_models("scribe_v3_live, scribe_v2_realtime, scribe_v2")
+    assert models == ["scribe_v2"] and len(warnings) == 2 and all("realtime" in w for w in warnings)
+    models, warnings = el.parse_models("scribe_v3_live, $$$")
+    assert models == list(el.DEFAULT_MODELS) and any("no usable model" in w for w in warnings)         # never ends up empty
+
+
+def test_the_configured_model_comes_from_env(tmp_path, monkeypatch):
+    env = tmp_path / "m.env"
+    env.write_text("ELEVENLABS_API_KEY=k\nELEVENLABS_STT_MODEL=scribe_v2, scribe_v1\n")
+    monkeypatch.setenv("A2T_ENV_FILE", str(env))
+    c = el.load_config()
+    assert c.models == ("scribe_v2", "scribe_v1") and c.model == "scribe_v2"
+    assert el.load_config.__doc__                                                                       # (config is re-read each call)
+
+
+def test_first_available_model_is_used_and_the_choice_is_remembered(tmp_path):
+    seen = []
+
+    def handler(request):
+        model = form_fields(request)["model_id"][0]
+        seen.append(model)
+        if model == "scribe_v3":
+            return unsupported(["scribe_v1", "scribe_v2"])
+        return httpx.Response(200, json=ok(words(("Hi", 0.0, 0.3, "speaker_0"))))
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    first = el.transcribe_file(cfg(), wav(tmp_path), client=client)
+    assert seen == ["scribe_v3", "scribe_v2"] and first.model == "scribe_v2"        # asked for v3, fell back to v2
+    seen.clear()
+    second = el.transcribe_file(cfg(), wav(tmp_path), client=client)
+    assert seen == ["scribe_v2"] and second.model == "scribe_v2"                    # learned: no wasted upload this time
+
+
+def test_scribe_v3_is_used_when_available(tmp_path):
+    seen = []
+    client = httpx.Client(transport=httpx.MockTransport(lambda r: (seen.append(form_fields(r)["model_id"][0]),
+                                                                    httpx.Response(200, json=ok(words(("Hi", 0, 1, "speaker_0")))))[1]))
+    assert el.transcribe_file(cfg(), wav(tmp_path), client=client).model == "scribe_v3" and seen == ["scribe_v3"]
+
+
+def test_no_available_model_gives_an_actionable_error_and_stops_asking(tmp_path):
+    calls = []
+
+    def handler(request):
+        calls.append(1)
+        return unsupported(["scribe_v1", "scribe_v2_medical"])
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    with pytest.raises(ElevenLabsError) as exc:
+        el.transcribe_file(cfg(models=("scribe_v3", "scribe_v2")), wav(tmp_path), client=client)
+    text = str(exc.value)
+    assert "ELEVENLABS_STT_MODEL" in text and "scribe_v1, scribe_v2_medical" in text
+    assert len(calls) == 1                                                           # its list shows v2 is unavailable too: no 2nd upload
+    with pytest.raises(ElevenLabsError):                                             # remembered: no more uploads at all
+        el.transcribe_file(cfg(models=("scribe_v3", "scribe_v2")), wav(tmp_path), client=client)
+    assert len(calls) == 1
+
+
+def test_other_errors_do_not_trigger_a_model_fallback(tmp_path):
+    calls = []
+
+    def handler(request):
+        calls.append(form_fields(request)["model_id"][0])
+        return httpx.Response(429, json={"detail": "quota"})
+
+    with pytest.raises(ElevenLabsError, match="too many requests"):
+        el.transcribe_file(cfg(), wav(tmp_path), client=httpx.Client(transport=httpx.MockTransport(handler)))
+    assert calls == ["scribe_v3"]
+
+
+# ---- what it cost: credits from the response headers, dollars from the configured rate ----------------------
+def test_credits_and_cost_are_read_from_the_response_headers(tmp_path):
+    headers = {"character-cost": "37", "fiat-cost-before-overages": "0.0123", "fiat-currency": "usd", "transcription-id": "tr_1"}
+    client = httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(200, json=ok(words(("Hi", 0, 1, "speaker_0"))), headers=headers)))
+    t = el.transcribe_file(cfg(), wav(tmp_path), client=client)
+    assert (t.credits, t.reported_cost, t.currency, t.transcription_id) == (37, 0.0123, "usd", "tr_1")
+    bare = httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(200, json=ok(words(("Hi", 0, 1, "speaker_0"))))))
+    t = el.transcribe_file(cfg(), wav(tmp_path), client=bare)
+    assert t.credits is None and t.reported_cost is None                              # missing headers: unknown, never invented
+
+
+def test_prices_parse_and_apply_per_model():
+    assert el.parse_prices("scribe_v3:0.20, scribe_v2:0.40") == ({"scribe_v3": 0.2, "scribe_v2": 0.4}, None, [])
+    assert el.parse_prices("0.25") == ({}, 0.25, [])
+    explicit, single, warnings = el.parse_prices("scribe_v3:free, -1, 0, x:nan")
+    assert explicit == {} and single is None and len(warnings) == 4
+    assert Config().price_per_hour("scribe_v3") == 0.2 and Config().price_per_hour("scribe_v2") is None   # built-in: only v3
+    assert Config(prices=(("scribe_v2", 0.4),), any_price=None).price_per_hour("scribe_v2") == 0.4
+    assert Config(prices=(), any_price=0.5).price_per_hour("anything") == 0.5
+
+
+def test_prices_from_env_override_the_built_in_rate(tmp_path, monkeypatch):
+    env = tmp_path / "p.env"
+    monkeypatch.setenv("A2T_ENV_FILE", str(env))
+    env.write_text("ELEVENLABS_API_KEY=k\nELEVENLABS_PRICE_PER_HOUR=scribe_v2:0.40\n")
+    c = el.load_config()
+    assert c.price_per_hour("scribe_v3") == 0.2 and c.price_per_hour("scribe_v2") == 0.4        # built-in kept, v2 added
+    env.write_text("ELEVENLABS_API_KEY=k\nELEVENLABS_PRICE_PER_HOUR=0.30\n")
+    c = el.load_config()
+    assert c.price_per_hour("scribe_v3") == 0.3 and c.price_per_hour("scribe_v2") == 0.3        # one rate for everything
+
+
+def test_cost_estimate_is_hours_times_rate():
+    cost, rate = el.estimate_cost(Config(), "scribe_v3", 3600)
+    assert (cost, rate) == (0.2, 0.2)
+    assert el.estimate_cost(Config(), "scribe_v3", 1800)[0] == pytest.approx(0.1)
+    assert el.estimate_cost(Config(), "scribe_v2", 3600) == (None, None)                         # no rate → no invented number
+    assert el.estimate_cost(Config(), "scribe_v3", None)[0] is None
+
+
+@pytest.mark.parametrize("amount, text", [(0.2, "$0.20"), (1234.5, "$1,234.50"), (0.0123, "$0.01"), (0.0099, "$0.0099"),
+                                          (0.00012, "$0.0001"), (0.00001, "<$0.0001"), (None, "")])
+def test_money_formatting(amount, text):
+    assert el.format_money(amount) == text
+
+
+def test_usage_summary_sums_tracks_and_prefers_the_calculated_cost():
+    tracks = {"system": {"model": "scribe_v3", "credits": 12, "seconds": 1800.0, "reported_cost": 0.1, "currency": "usd", "transcription_id": "a"},
+              "mic": {"model": "scribe_v3", "credits": 3, "seconds": 1800.0, "reported_cost": 0.1, "currency": "usd", "transcription_id": "b"}}
+    u = el.summarize_usage(Config(), tracks)
+    assert u["credits"] == 15 and u["seconds"] == 3600.0
+    assert u["cost"] == pytest.approx(0.2) and u["cost_source"] == "calculated" and u["rate_per_hour"] == 0.2
+    assert u["per_track"]["mic"]["credits"] == 3 and u["transcription_ids"] == ["a", "b"]
+    assert el.describe_usage(u) == "ElevenLabs charged 15 credits · ≈ $0.20"
+
+
+def test_usage_summary_falls_back_to_the_reported_cost_or_to_nothing():
+    one = {"mic": {"model": "scribe_v2", "credits": 1, "seconds": 2.0, "reported_cost": 0.0001, "currency": "usd", "transcription_id": None}}
+    u = el.summarize_usage(Config(), one)                                                        # no rate for scribe_v2
+    assert u["cost_source"] == "reported" and u["cost"] == 0.0001 and u["rate_per_hour"] is None
+    nothing = {"mic": {"model": "scribe_v2", "credits": None, "seconds": 2.0, "reported_cost": None, "currency": None, "transcription_id": None}}
+    u = el.summarize_usage(Config(), nothing)
+    assert u["credits"] is None and u["cost"] is None and el.describe_usage(u) == "ElevenLabs did not report what this cost."
+    assert el.describe_usage(None) == ""
+
+
+def test_pipeline_records_the_model_used_and_the_total_cost(tmp_path):
+    def handler(request):
+        fields = form_fields(request)
+        if fields["model_id"] == ["scribe_v3"]:
+            return unsupported(["scribe_v2"])
+        credits = "12" if fields["diarize"] == ["true"] else "3"
+        return httpx.Response(200, json=ok(words(("Hello", 0.0, 0.5, "speaker_0"), ("there.", 0.5, 1.0, "speaker_0"))),
+                              headers={"character-cost": credits, "fiat-cost-before-overages": "0.002", "fiat-currency": "usd"})
+
+    config = Config(api_key=KEY, prices=(("scribe_v2", 0.40),))
+    session = make_session(tmp_path)
+    _, meta = pipeline.transcribe_session(session, "tiny", engine="elevenlabs", eleven_config=config, dictionary=Dictionary(),
+                                          eleven_client=httpx.Client(transport=httpx.MockTransport(handler)))
+    assert meta["elevenlabs_model"] == "scribe_v2" and meta["elevenlabs_model_requested"] == "scribe_v3"      # fell back
+    u = meta["elevenlabs_usage"]
+    assert u["credits"] == 15 and u["seconds"] == 10.0                                                         # 2 tracks × 5 s billed
+    assert u["cost"] == pytest.approx(10 / 3600 * 0.40, rel=1e-3) and u["rate_per_hour"] == 0.40
+    md = session.raw_md.read_text()
+    assert "Transcribed with ElevenLabs `scribe_v2` (scribe_v3 was not available)" in md
+    assert "ElevenLabs charged 15 credits · ≈ $0.0011" in md

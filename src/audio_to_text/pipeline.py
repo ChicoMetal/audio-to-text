@@ -75,6 +75,7 @@ def transcribe_session(
     transcriber = Transcriber(model, device) if engine == "whisper" else None
     whisper_prompt = build_prompt(terms, prompt)
     dictionary_hits: Counter = Counter()
+    eleven_usage: dict[str, dict] = {}                 # per track: what ElevenLabs charged
     eleven_speakers: dict[str, dict[str, str]] = {}   # per track: ElevenLabs speaker id → label (helps fill in .env voices)
 
     segments: list[Segment] = []
@@ -88,11 +89,12 @@ def transcribe_session(
         labelled = False
         if eleven:
             track_is_me = track == "mic" and mic_is_me
-            track_segments, track_info, ids = _transcribe_elevenlabs(
+            track_segments, track_info, ids, track_usage = _transcribe_elevenlabs(
                 eleven, session.track_path(track), track, language=language, diarize=diarize and not track_is_me,
                 num_speakers=num_speakers, terms=terms, fixed_speaker=me if track_is_me else None,
                 speaker_label=speaker_label, on_progress=on_progress, client=eleven_client)
             labelled = track_is_me or (diarize and bool(ids))
+            eleven_usage[track] = track_usage
             if ids:
                 eleven_speakers[track] = ids
         else:
@@ -138,7 +140,9 @@ def transcribe_session(
         "skipped_silent_tracks": skipped,
         "engine": engine,
         "whisper_model": model if engine == "whisper" else None,
-        "elevenlabs_model": eleven.model if eleven else None,
+        "elevenlabs_model": next(iter(eleven_usage.values()))["model"] if eleven_usage else None,   # the one actually used
+        "elevenlabs_model_requested": eleven.model if eleven else None,
+        "elevenlabs_usage": eleven_mod.summarize_usage(eleven, eleven_usage) if eleven and eleven_usage else None,
         "elevenlabs_speakers": eleven_speakers or None,
         "echo_segments_dropped": echo_dropped,
         "speakers": _speaker_names(segments),
@@ -155,8 +159,8 @@ def _transcribe_elevenlabs(
     config: "eleven_mod.Config", path: Path, track: str, *, language: str | None, diarize: bool,
     num_speakers: int | None, terms: list[str], fixed_speaker: str | None, speaker_label: str,
     on_progress: Progress | None, client=None,
-) -> tuple[list[Segment], dict, dict[str, str]]:
-    """One track through the ElevenLabs API → (segments, info like Whisper's, {speaker id → label})."""
+) -> tuple[list[Segment], dict, dict[str, str], dict]:
+    """One track through the ElevenLabs API → (segments, info like Whisper's, {speaker id → label}, what it cost)."""
     label = f"Transcribing {track} with ElevenLabs"
     seconds = audio_duration(path)
 
@@ -173,9 +177,11 @@ def _transcribe_elevenlabs(
         on_progress(label, 1.0, 1.0)
     segments, ids = eleven_mod.build_segments(
         result.words, config.voices, fixed_speaker=fixed_speaker, prefix=speaker_label)
-    info = {"language": result.language, "language_probability": result.language_probability,
-            "duration": round(result.duration or seconds or (segments[-1].end if segments else 0.0), 1)}
-    return segments, info, ids
+    billed = result.duration or seconds or (segments[-1].end if segments else 0.0)
+    info = {"language": result.language, "language_probability": result.language_probability, "duration": round(billed, 1)}
+    usage = {"model": result.model, "credits": result.credits, "seconds": billed, "reported_cost": result.reported_cost,
+             "currency": result.currency, "transcription_id": result.transcription_id}
+    return segments, info, ids, usage
 
 
 def _speaker_names(segments: list[Segment]) -> list[str]:
@@ -279,7 +285,11 @@ def _info_lines(meta: dict) -> list[str]:
     if meta.get("speakers"):
         lines.append(f"Speakers: {', '.join(meta['speakers'])}")
     if meta.get("engine") == "elevenlabs":
-        lines.append(f"Transcribed with ElevenLabs `{meta.get('elevenlabs_model')}` (audio uploaded to ElevenLabs)")
+        used, asked = meta.get("elevenlabs_model"), meta.get("elevenlabs_model_requested")
+        fallback = f" ({asked} was not available)" if asked and used and asked != used else ""
+        lines.append(f"Transcribed with ElevenLabs `{used}`{fallback} (audio uploaded to ElevenLabs)")
+        if meta.get("elevenlabs_usage"):
+            lines.append(eleven_mod.describe_usage(meta["elevenlabs_usage"]))
     else:
         lines.append(f"Transcribed with Whisper `{meta.get('whisper_model')}`")
     if meta.get("ollama_model"):

@@ -107,6 +107,7 @@ def test_job_runs_reports_progress_and_can_be_cancelled(env, monkeypatch):
         for i in range(100):
             progress("Transcribing system", i, 100)
             time.sleep(0.02)
+        return [], {}
 
     monkeypatch.setattr(server.pipeline, "transcribe_session", slow_transcribe)
     url = f"/api/sessions/{s.dir.name}/process"
@@ -275,6 +276,7 @@ def test_elevenlabs_is_off_by_default_and_refused_when_not_configured(env, monke
 
     def fake_transcribe(session, *args, **kwargs):
         seen.update(kwargs)
+        return [], {}
 
     monkeypatch.setattr(server.pipeline, "transcribe_session", fake_transcribe)
     assert client.post(url, headers=H, json={"refine": False, "engine": "elevenlabs"}).status_code == 400   # no key yet
@@ -293,7 +295,7 @@ def test_elevenlabs_engine_reaches_the_pipeline_when_configured(env, monkeypatch
     assert client.put("/api/settings", headers=H, json={"elevenlabs_enabled": True}).status_code == 200   # the master switch
     s = make_session(root, "e2", transcript=False)
     seen = {}
-    monkeypatch.setattr(server.pipeline, "transcribe_session", lambda session, *a, **k: seen.update(k))
+    monkeypatch.setattr(server.pipeline, "transcribe_session", lambda session, *a, **k: (seen.update(k), ([], {}))[1])
     r = client.post(f"/api/sessions/{s.dir.name}/process", headers=H, json={"refine": False, "engine": "elevenlabs"})
     assert r.status_code == 200
     for _ in range(50):
@@ -407,7 +409,7 @@ def test_off_means_off_the_server_refuses_elevenlabs_even_from_an_old_tab(env, m
     configure_elevenlabs(tmp, monkeypatch)                                   # key present, switch NOT turned on
     s = make_session(root, "off", transcript=False)
     seen = []
-    monkeypatch.setattr(server.pipeline, "transcribe_session", lambda session, *a, **k: seen.append(k["engine"]))
+    monkeypatch.setattr(server.pipeline, "transcribe_session", lambda session, *a, **k: (seen.append(k["engine"]), ([], {}))[1])
     url = f"/api/sessions/{s.dir.name}/process"
     r = client.post(url, headers=H, json={"refine": False, "engine": "elevenlabs"})
     assert r.status_code == 409 and "turned off" in r.json()["detail"]
@@ -423,7 +425,7 @@ def test_on_allows_elevenlabs_and_whisper_stays_available_per_run(env, monkeypat
     client.put("/api/settings", headers=H, json={"elevenlabs_enabled": True})
     s = make_session(root, "on", transcript=False)
     seen = []
-    monkeypatch.setattr(server.pipeline, "transcribe_session", lambda session, *a, **k: seen.append(k["engine"]))
+    monkeypatch.setattr(server.pipeline, "transcribe_session", lambda session, *a, **k: (seen.append(k["engine"]), ([], {}))[1])
     url = f"/api/sessions/{s.dir.name}/process"
     assert client.post(url, headers=H, json={"refine": False, "engine": "elevenlabs"}).status_code == 200
     wait_done(client)
@@ -441,3 +443,68 @@ def test_settings_file_problems_mean_off():
         assert st.load().elevenlabs_enabled is False, junk                   # corrupt / wrong type: only a real `true` counts
     st.save(st.Settings(True))
     assert st.load().elevenlabs_enabled is True
+
+
+# ---- credits label data -------------------------------------------------------------------------------------------
+USAGE = {"credits": 15, "seconds": 10.0, "cost": 0.0006, "cost_source": "calculated", "currency": "usd", "rate_per_hour": 0.2,
+         "reported_cost": 0.002, "per_track": {"system": {"credits": 12, "seconds": 5.0, "model": "scribe_v3"}}, "transcription_ids": []}
+
+
+def test_job_exposes_what_elevenlabs_charged(env, monkeypatch):
+    client, root, tmp = env
+    configure_elevenlabs(tmp, monkeypatch)
+    client.put("/api/settings", headers=H, json={"elevenlabs_enabled": True})
+    s = make_session(root, "cost", transcript=False)
+    monkeypatch.setattr(server.pipeline, "transcribe_session", lambda session, *a, **k: ([], {"elevenlabs_usage": USAGE}))
+    assert client.post(f"/api/sessions/{s.dir.name}/process", headers=H, json={"refine": False, "engine": "elevenlabs"}).status_code == 200
+    job = wait_done(client)
+    assert job["state"] == "done" and job["usage"]["credits"] == 15 and job["usage"]["cost"] == 0.0006
+
+
+def test_whisper_jobs_have_no_usage(env, monkeypatch):
+    client, root, _ = env
+    s = make_session(root, "local", transcript=False)
+    monkeypatch.setattr(server.pipeline, "transcribe_session", lambda session, *a, **k: ([], {}))
+    client.post(f"/api/sessions/{s.dir.name}/process", headers=H, json={"refine": False})
+    assert wait_done(client)["usage"] is None
+
+
+def test_session_summary_carries_usage_and_the_requested_model(env):
+    client, root, _ = env
+    s = make_session(root, "u")
+    meta = {"title": "T", "tracks": ["system"], "speakers": ["Ana"], "engine": "elevenlabs", "elevenlabs_model": "scribe_v2",
+            "elevenlabs_model_requested": "scribe_v3", "elevenlabs_usage": USAGE}
+    save_json(s.raw_json, [Segment(0, 1, "Hi.", "Ana")], meta)
+    d = client.get(f"/api/sessions/{s.dir.name}").json()
+    assert d["elevenlabs_usage"]["credits"] == 15 and d["elevenlabs_model"] == "scribe_v2" and d["elevenlabs_model_requested"] == "scribe_v3"
+
+
+def test_health_reports_models_and_rate_without_secrets(env, monkeypatch):
+    client, _, tmp = env
+    env_file = tmp / "eleven.env"
+    env_file.write_text(f"ELEVENLABS_API_KEY={SECRET}\nELEVENLABS_STT_MODEL=scribe_v3,scribe_v2\nELEVENLABS_PRICE_PER_HOUR=scribe_v3:0.25\n")
+    monkeypatch.setenv("A2T_ENV_FILE", str(env_file))
+    r = client.get("/api/health")
+    e = r.json()["elevenlabs"]
+    assert e["models"] == ["scribe_v3", "scribe_v2"] and e["model"] == "scribe_v3" and e["price_per_hour"] == 0.25
+    assert SECRET not in r.text
+
+
+def test_server_says_when_its_own_code_changed_after_it_started(tmp_path):
+    code = tmp_path / "pkg"
+    code.mkdir()
+    module = code / "mod.py"
+    module.write_text("x = 1\n")
+    app = server.create_app(tmp_path / "rec", extra_hosts=("testserver",), watch_dir=code)
+    with TestClient(app) as client:
+        assert client.get("/api/status").json()["restart_needed"] is False
+        later = module.stat().st_mtime_ns + 5_000_000_000
+        os.utime(module, ns=(later, later))                                    # the code on disk is now newer
+        assert client.get("/api/status").json()["restart_needed"] is True
+        (code / "new_module.py").write_text("y = 2\n")                         # a brand-new file counts too
+        assert client.get("/api/status").json()["restart_needed"] is True
+
+
+def test_a_server_started_on_current_code_does_not_complain(env):
+    client, _, _ = env
+    assert client.get("/api/status").json()["restart_needed"] is False
